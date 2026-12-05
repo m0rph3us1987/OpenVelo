@@ -1,7 +1,7 @@
 import fs from 'fs';
 import path from 'path';
-import { getChatSession, getProject, getChatDir, getProjectModels } from '@/lib/db';
-import { serveRegistry } from '@/lib/opencode-serve-registry';
+import { getChatSession, getProject, getChatDir } from '@/lib/db';
+import { serveRegistry } from '@/lib/agent2-session-registry';
 import { transitionTo } from './index';
 import { stageWsManager } from '@/lib/stage-ws-manager';
 import { loggerService } from '@/lib/logger-service';
@@ -30,7 +30,7 @@ export async function handleAnalyzing(chatId: number): Promise<void> {
     return;
   }
 
-  loggerService.appendVerbose(chatId, 'workflow:analyzing', `Creating OpenCode server session`);
+  loggerService.appendVerbose(chatId, 'workflow:analyzing', `Starting agent session server`);
   const client = serveRegistry.getOrCreate(chatId, chatDir, process.env);
 
   await client.ensureStarted().catch((err) => {
@@ -46,7 +46,6 @@ export async function handleAnalyzing(chatId: number): Promise<void> {
 
   if (chat.sub_stage === 'analyzing') {
     loggerService.appendVerbose(chatId, 'workflow:analyzing', `Starting analysis`);
-    const models = getProjectModels(project.id);
     const sessionId = await client.createSession();
     serveRegistry.setSession(chatId, 'analyzing', sessionId);
 
@@ -64,7 +63,7 @@ export async function handleAnalyzing(chatId: number): Promise<void> {
     loggerService.appendVerbose(chatId, 'workflow:analyzing', prompt);
 
     try {
-      await client.sendMessage(sessionId, prompt, models.analyzer_model);
+      await client.sendMessage(sessionId, prompt, { projectId: project.id, phase: 'analyzer' });
 
       const repoContextPath = path.join(repoDir, 'REPOSITORY.md');
       if (fs.existsSync(repoContextPath)) {

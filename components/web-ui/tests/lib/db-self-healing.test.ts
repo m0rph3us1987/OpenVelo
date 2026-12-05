@@ -90,4 +90,21 @@ describe('db.ts self-healing retry mechanics', () => {
       assert.fail('Self-healing trigger condition failed');
     }
   });
+
+  it('prevents test job from running when job_retry is received if it has uncompleted dependencies', () => {
+    // 1. Create Implementation Job & Test Job
+    const implJob = insertLocalJob(1, { title: 'Impl', description: 'Desc', type: 'implementation' });
+    const testJob = insertLocalJob(1, { title: 'Test Impl', description: 'Desc', type: 'test', dependsOn: [String(implJob.id)] });
+
+    // 2. Self-healing spawns fix job and updates testJob dependencies
+    const fixJob = insertLocalJob(1, { title: 'Impl Fix', description: 'Fix', type: 'implementation' });
+    resetJob(testJob.id, true);
+    updateJob(testJob.id, { depends_on: JSON.stringify([String(fixJob.id)]) });
+
+    // 3. Verify getNextRunnableJobs does NOT pick up testJob while fixJob is PENDING
+    const { getNextRunnableJobs } = require('@/lib/db');
+    const runnable = getNextRunnableJobs(1, 10);
+    assert.deepStrictEqual(runnable.map((j: any) => j.id), [implJob.id, fixJob.id]);
+    assert.strictEqual(runnable.some((j: any) => j.id === testJob.id), false);
+  });
 });

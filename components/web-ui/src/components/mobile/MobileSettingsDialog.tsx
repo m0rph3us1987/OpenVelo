@@ -20,6 +20,7 @@ import { Button } from '@/components/ui/button';
 import { ModelsTab } from '@/components/models/ModelsTab';
 import { MobileUsersTab } from './MobileUsersBody';
 import { MobileGroupsTab } from './MobileGroupsBody';
+import { LlmEndpointsTab } from '@/components/settings/LlmEndpointsTab';
 import { useThemeContext } from '@/components/theme/ThemeProvider';
 import { useAuth } from '@/context/AuthContext';
 import { useToast } from '@/context/ToastContext';
@@ -43,11 +44,11 @@ const THEME_LABELS: Record<string, string> = {
   nord: 'Nord',
 };
 
-type SectionId = 'general' | 'models' | 'users' | 'groups';
+type SectionId = 'general' | 'models' | 'users' | 'groups' | 'llm-endpoints';
 
 function getSections(isAdmin: boolean): SectionId[] {
   return isAdmin
-    ? ['general', 'users', 'groups', 'models']
+    ? ['general', 'users', 'groups', 'llm-endpoints', 'models']
     : ['general', 'models'];
 }
 
@@ -149,7 +150,7 @@ export function MobileSettingsDialog({ open, onOpenChange }: MobileSettingsDialo
             <ul className="flex items-center gap-1 overflow-x-auto min-h-[48px]">
               {sections.map((id) => {
                 const active = id === activeSection;
-                const label = id.charAt(0).toUpperCase() + id.slice(1);
+                const label = id === 'llm-endpoints' ? 'LLM Endpoints' : id.charAt(0).toUpperCase() + id.slice(1);
                 return (
                   <li key={id}>
                     <button
@@ -268,6 +269,11 @@ export function MobileSettingsDialog({ open, onOpenChange }: MobileSettingsDialo
             {activeSection === 'groups' && isAdmin && (
               <div className="[&_button]:min-h-11">
                 <MobileGroupsTab />
+              </div>
+            )}
+            {activeSection === 'llm-endpoints' && isAdmin && (
+              <div className="[&_button]:min-h-11 overflow-x-auto">
+                <LlmEndpointsTab />
               </div>
             )}
           </div>

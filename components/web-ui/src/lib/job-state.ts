@@ -1,4 +1,5 @@
 import type { WebSocket } from 'ws';
+import { redactDiagnostics } from './diagnostic-redaction';
 import type { JobStatus, JobStatusPlanEntry, JobStatusUsage } from './types';
 
 const STATE_REQUEST_TIMEOUT_MS = 3000;
@@ -21,7 +22,7 @@ export function resolvePendingStateRequest(
     const resolver = pendingStateRequests.get(jobId);
     if (!resolver) return false;
     pendingStateRequests.delete(jobId);
-    resolver({ state, plan, usage });
+    resolver(redactDiagnostics({ state, plan, usage }));
     return true;
 }
 

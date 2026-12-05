@@ -10,10 +10,12 @@ import {
   SelectValue,
 } from '@/components/ui/select';
 import { Switch } from '@/components/ui/switch';
-import { ModelSelect } from '@/components/ui/model-select';
+import { ProjectModelFields } from '@/components/projects/ProjectModelFields';
+import { WorkflowSelect } from '@/components/projects/WorkflowSelect';
+import { useWorkflows } from '@/hooks/useWorkflows';
 import { cn } from '@/lib/utils';
 import type { ProjectFormData, Project } from '@/lib/types';
-import type { Model } from '@/lib/db';
+import type { ModelRef } from '@/lib/llm-endpoints';
 
 export const MOBILE_DEFAULTS: ProjectFormData = {
   name: '',
@@ -22,9 +24,10 @@ export const MOBILE_DEFAULTS: ProjectFormData = {
   repo_host: 'github',
   repo_url: '',
   repo_pat: '',
-  docker_image: 'openvelo-agent:linux',
-  docker_image_tester: 'openvelo-tester:linux',
-  backend: 'opencode',
+  docker_image: 'openvelo-agent2:linux',
+  coder_workflow_id: null,
+  tester_workflow_id: null,
+  reasoning_overrides: {},
   default_model: '',
   execution_model: '',
   analyzer_model: '',
@@ -39,10 +42,12 @@ export const MOBILE_DEFAULTS: ProjectFormData = {
   staging_branch: 'staging',
   poll_interval: 60000,
   agent_max_timeout: 300,
+  agent_cmd_timeout: 1800,
   max_parallel_jobs: 1,
   max_retries: 3,
   agent_max_retries: 3,
   remove_deleted_containers: true,
+  allow_docker: false,
 };
 
 export function mobileToFormData(project: Project): ProjectFormData {
@@ -52,10 +57,11 @@ export function mobileToFormData(project: Project): ProjectFormData {
     port: project.port,
     repo_host: project.repo_host || 'github',
     repo_url: project.repo_url,
-    repo_pat: project.repo_pat || '',
+    repo_pat: '',
     docker_image: project.docker_image,
-    docker_image_tester: project.docker_image_tester,
-    backend: project.backend,
+    coder_workflow_id: project.coder_workflow_id ?? null,
+    tester_workflow_id: project.tester_workflow_id ?? null,
+    reasoning_overrides: { ...(project.reasoning_overrides ?? {}) },
     default_model: project.default_model ?? '',
     execution_model: project.execution_model ?? '',
     analyzer_model: project.analyzer_model ?? '',
@@ -70,10 +76,12 @@ export function mobileToFormData(project: Project): ProjectFormData {
     staging_branch: project.staging_branch,
     poll_interval: project.poll_interval,
     agent_max_timeout: project.agent_max_timeout,
+    agent_cmd_timeout: project.agent_cmd_timeout ?? 1800,
     max_parallel_jobs: project.max_parallel_jobs,
     max_retries: project.max_retries ?? 3,
     agent_max_retries: project.agent_max_retries ?? 3,
     remove_deleted_containers: (project.remove_deleted_containers ?? 1) === 1,
+    allow_docker: (project.allow_docker ?? 0) === 1,
   };
 }
 
@@ -82,8 +90,9 @@ interface MobileProjectFormProps {
   onChange: (next: ProjectFormData) => void;
   activeSection: string;
   focusFieldOverride?: string | null;
-  models: Model[];
+  models: ModelRef[];
   hasInitial: boolean;
+  hasRepoPat?: boolean;
 }
 
 interface FieldProps {
@@ -138,7 +147,9 @@ export function MobileProjectForm({
   focusFieldOverride,
   models,
   hasInitial,
+  hasRepoPat,
 }: MobileProjectFormProps) {
+  const { workflows } = useWorkflows();
   React.useEffect(() => {
     if (focusFieldOverride) {
       const input = document.getElementById(focusFieldOverride);
@@ -198,7 +209,7 @@ export function MobileProjectForm({
             required
           />
           <Field
-            label="Repo Token"
+            label={hasRepoPat ? 'Repo Token (saved)' : 'Repo Token'}
             id="repo_pat"
             type="password"
             value={value.repo_pat}
@@ -218,18 +229,27 @@ export function MobileProjectForm({
       return (
         <div className="space-y-4">
           <Field
-            label="Docker Image Implementer"
+            label="Agent Docker Image"
             id="docker_image"
             value={value.docker_image}
             onChange={set('docker_image')}
-            placeholder="openvelo-agent:linux"
+            placeholder="openvelo-agent2:linux"
           />
-          <Field
-            label="Docker Image Tester"
-            id="docker_image_tester"
-            value={value.docker_image_tester}
-            onChange={set('docker_image_tester')}
-            placeholder="openvelo-tester:linux"
+          <WorkflowSelect
+            id="coder_workflow_id"
+            label="Coder workflow"
+            kind="coder"
+            workflows={workflows}
+            value={value.coder_workflow_id}
+            onChange={(v) => onChange({ ...value, coder_workflow_id: v })}
+          />
+          <WorkflowSelect
+            id="tester_workflow_id"
+            label="Tester workflow"
+            kind="tester"
+            workflows={workflows}
+            value={value.tester_workflow_id}
+            onChange={(v) => onChange({ ...value, tester_workflow_id: v })}
           />
           <Field
             label="Build CMD"
@@ -238,7 +258,7 @@ export function MobileProjectForm({
             onChange={set('build_cmd')}
             placeholder="make build"
           />
-          <Field
+           <Field
             label="Test CMD"
             id="test_cmd"
             value={value.test_cmd}
@@ -274,6 +294,13 @@ export function MobileProjectForm({
             onChange={setNum('agent_max_timeout')}
           />
           <Field
+            label="Command Timeout (seconds)"
+            id="agent_cmd_timeout"
+            type="number"
+            value={value.agent_cmd_timeout}
+            onChange={setNum('agent_cmd_timeout')}
+          />
+          <Field
             label="Poll Interval (ms)"
             id="poll_interval"
             type="number"
@@ -293,86 +320,31 @@ export function MobileProjectForm({
               </span>
             </div>
           </div>
+          <div className="space-y-2">
+            <Label htmlFor="allow_docker">Allow Docker access</Label>
+            <div className="flex items-center space-x-2 pt-1">
+              <Switch
+                id="allow_docker"
+                checked={value.allow_docker}
+                onCheckedChange={setBool('allow_docker')}
+              />
+              <span className="text-sm text-muted-foreground">
+                {value.allow_docker ? 'Agents can build and run Docker containers' : 'No Docker access for agents'}
+              </span>
+            </div>
+            <p className="text-xs text-muted-foreground">
+              Mounts the host Docker socket into agent containers. This grants agents root-equivalent access to the host.
+            </p>
+          </div>
         </div>
       );
     case 'models':
       return (
-        <div className="space-y-4">
-          <ModelSelect
-            label="Default Model *"
-            id="default_model"
-            value={value.default_model}
-            onChange={set('default_model')}
-            models={models}
-            required
-          />
-          <h3 className="text-sm font-semibold">Agent Models</h3>
-          <ModelSelect
-            label="Blueprint Model"
-            id="blueprint_model"
-            value={value.blueprint_model}
-            onChange={set('blueprint_model')}
-            models={models}
-            includeDefaultOption
-          />
-          <ModelSelect
-            label="Coding Model"
-            id="execution_model"
-            value={value.execution_model}
-            onChange={set('execution_model')}
-            models={models}
-            includeDefaultOption
-          />
-          <ModelSelect
-            label="Review Model"
-            id="review_model"
-            value={value.review_model}
-            onChange={set('review_model')}
-            models={models}
-            includeDefaultOption
-          />
-          <ModelSelect
-            label="Documentation Model"
-            id="documentation_model"
-            value={value.documentation_model}
-            onChange={set('documentation_model')}
-            models={models}
-            includeDefaultOption
-          />
-          <h3 className="text-sm font-semibold">Web-UI Models</h3>
-          <ModelSelect
-            label="Analyzer Model"
-            id="analyzer_model"
-            value={value.analyzer_model}
-            onChange={set('analyzer_model')}
-            models={models}
-            includeDefaultOption
-          />
-          <ModelSelect
-            label="Chat Model"
-            id="chat_model"
-            value={value.chat_model}
-            onChange={set('chat_model')}
-            models={models}
-            includeDefaultOption
-          />
-          <ModelSelect
-            label="Requirement Model"
-            id="requirement_model"
-            value={value.requirement_model}
-            onChange={set('requirement_model')}
-            models={models}
-            includeDefaultOption
-          />
-          <ModelSelect
-            label="Planning Model"
-            id="planning_model"
-            value={value.planning_model}
-            onChange={set('planning_model')}
-            models={models}
-            includeDefaultOption
-          />
-        </div>
+        <ProjectModelFields
+          value={value}
+          onChange={(patch) => onChange({ ...value, ...patch })}
+          models={models}
+        />
       );
     default:
       return null;

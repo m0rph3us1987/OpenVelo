@@ -28,14 +28,14 @@ DISCOVERED JOBS:
 {DISCOVERED_JOBS_JSON}
 
 For each Job in the list:
-1. Spawn a Kilo sub-agent (using your native sub-agent/task tool).
-2. Instruct the sub-agent to:
+1. Handle that single Job yourself (sub-agents are not available), one Job at a time.
+2. For it:
    - Read the requirement document at the specified line mappings (`line_mapping`).
    - Read the relevant SKILL.md and architecture files for context.
    - Generate detailed implementation specifications (schema changes, API routes, UI components, tests).
    - Write its output as a JSON file directly to `{CHAT_DIR}/plan/job-{index}.json`.
 
-The sub-agent's JSON output MUST follow this exact schema:
+The JSON output MUST follow this exact schema:
 ```json
 {
   "index": 1,
@@ -48,10 +48,10 @@ The sub-agent's JSON output MUST follow this exact schema:
 
 ## CRITICAL RULES — READ CAREFULLY
 
-1. Spawn the sub-agents in batches of at most 4 concurrently (e.g., spawn the first 4, wait for them to report completion, then spawn the next batch of 4, and so on) to prevent rate limits and resource issues while maintaining speed. Do NOT spawn all sub-agents concurrently or in a single assistant turn if there are more than 4.
-2. After every sub-agent reports completion, do a single `read` on each expected `job-{index}.json` file to confirm the file exists and is valid JSON. Do NOT re-read the file content, do NOT review, do NOT cross-check, do NOT edit the files, do NOT chain additional sub-agents.
+1. Write each `job-{index}.json` with `write_file` as soon as its specification is done, then move on to the next Job.
+2. After all Jobs are written, do a single `read_file` on each expected `job-{index}.json` file to confirm the file exists and is valid JSON. Do NOT review, do NOT cross-check, do NOT edit the files.
 3. As your FINAL action, emit exactly one short text reply of the form:
    `All N specifications written to {CHAT_DIR}/plan/`
    and then STOP. Do not call any more tools, do not start new turns, do not summarise the work.
 
-The backend monitors the filesystem and will read the JSON files as soon as they appear. Your only job is to spawn the sub-agents in batches of at most 4 and end your turn.
+The backend monitors the filesystem and will read the JSON files as soon as they appear. Your only job is to write the specification files and end your turn.

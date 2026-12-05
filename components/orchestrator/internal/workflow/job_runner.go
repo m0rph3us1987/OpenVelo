@@ -3,6 +3,7 @@ package workflow
 import (
 	"context"
 	"fmt"
+	"strings"
 	"time"
 
 	"openvelo/orchestrator/internal/agentws"
@@ -60,17 +61,16 @@ func ProcessSingleJob(ctx context.Context, job wsclient.JobPayload) {
 
 	jobContent := FormatJobMarkdownFromJob(job)
 
-	jobKind := "agent"
-	if job.Type != nil && *job.Type == "test" {
-		jobKind = "tester"
-	}
+	jobKind := JobKind(job)
 
 	spawnImage := cfg.DockerImage
 	if job.DockerImage != nil && *job.DockerImage != "" {
 		spawnImage = *job.DockerImage
-	} else if jobKind == "tester" && cfg.DockerImageTester != "" {
-		spawnImage = cfg.DockerImageTester
 	}
+	if spawnImage == "" {
+		spawnImage = config.DefaultDockerImage
+	}
+	fmt.Printf("[JOB %d] Workflow %q (kind=%s) on image %s\n", job.ID, job.WorkflowName, jobKind, spawnImage)
 
 	spawnRes, err := docker.GetManager().SpawnAgent(ctx, job.ID, jobKind, spawnImage)
 	if err != nil {
@@ -114,14 +114,14 @@ func ProcessSingleJob(ctx context.Context, job wsclient.JobPayload) {
 	}
 
 	var connectErr error
-	if jobKind == "tester" {
+	if jobKind == JobKindTester {
 		passedTests := ""
 		if job.PassedTests != nil {
 			passedTests = *job.PassedTests
 		}
-		connectErr = agentws.ConnectToTester(ctx, job.ID, spawnRes.ContainerID, spawnRes.Host, spawnRes.Port, title, jobContent, retryCount, passedTests)
+		connectErr = agentws.ConnectToTester(ctx, job.ID, spawnRes.ContainerID, spawnRes.Host, spawnRes.Port, title, jobContent, retryCount, passedTests, job.WorkflowYAML)
 	} else {
-		connectErr = agentws.ConnectToAgent(ctx, job.ID, spawnRes.ContainerID, spawnRes.Host, spawnRes.Port, title, jobContent, retryCount)
+		connectErr = agentws.ConnectToAgent(ctx, job.ID, spawnRes.ContainerID, spawnRes.Host, spawnRes.Port, title, jobContent, retryCount, job.WorkflowYAML)
 	}
 	if connectErr != nil {
 		fmt.Printf("[JOB %d] %s connection failed: %v\n", job.ID, jobKind, connectErr)
@@ -145,6 +145,31 @@ func ProcessSingleJob(ctx context.Context, job wsclient.JobPayload) {
 				"jobId": job.ID,
 			})
 		}
+	}
+}
+
+// Container/job kinds passed to docker.SpawnAgent and exported to the
+// container as JOB_KIND. agent2 only uses JOB_KIND as a fallback when the
+// handshake carries no workflow.
+const (
+	JobKindAgent  = "agent"
+	JobKindTester = "tester"
+)
+
+// JobKind derives the container kind from the job's workflow_kind
+// ("tester" → tester, anything else → coder/agent). When workflow_kind is
+// absent (older web-ui), a job of type "test" is treated as a tester.
+func JobKind(job wsclient.JobPayload) string {
+	switch strings.ToLower(strings.TrimSpace(job.WorkflowKind)) {
+	case "tester":
+		return JobKindTester
+	case "":
+		if job.Type != nil && *job.Type == "test" {
+			return JobKindTester
+		}
+		return JobKindAgent
+	default:
+		return JobKindAgent
 	}
 }
 

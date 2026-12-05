@@ -1,0 +1,17 @@
+name: tester
+kind: tester
+description: Fixture tester workflow
+roles:
+  planner:
+    prompt_text: Plan the tests.
+  tester:
+    prompt_text: Run one test entry.
+  verdict:
+    prompt_text: Aggregate the verdicts.
+steps:
+  - id: planning
+    builtin: tester.plan
+  - id: testing
+    builtin: tester.entries
+  - id: verdict
+    builtin: tester.verdict

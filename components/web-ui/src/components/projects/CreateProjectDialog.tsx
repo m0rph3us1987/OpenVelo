@@ -8,7 +8,7 @@ import {
 } from '@/components/ui/dialog';
 import { ProjectForm } from './ProjectForm';
 import type { ProjectFormData } from '@/lib/types';
-import type { Model } from '@/lib/db';
+import type { ModelRef } from '@/lib/llm-endpoints';
 import { Loader2, CheckCircle2, XCircle, AlertCircle } from 'lucide-react';
 import { cn } from '@/lib/utils';
 import { INITIAL_VALIDATION_STEPS, runCreateValidation } from '@/lib/project-validation';
@@ -46,7 +46,7 @@ export function CreateProjectDialog({ open, onOpenChange, onCreated }: CreatePro
   const [validationSteps, setValidationSteps] = React.useState<ValidationStep[]>(INITIAL_STEPS);
   const [activeTabOverride, setActiveTabOverride] = React.useState<string | null>(null);
   const [focusFieldOverride, setFocusFieldOverride] = React.useState<string | null>(null);
-  const [models, setModels] = React.useState<Model[]>([]);
+  const [models, setModels] = React.useState<ModelRef[]>([]);
 
   React.useEffect(() => {
     if (!open) {
@@ -61,7 +61,7 @@ export function CreateProjectDialog({ open, onOpenChange, onCreated }: CreatePro
       .catch(() => {});
     fetch('/api/models')
       .then((r) => r.json())
-      .then((data: Model[]) => setModels(data))
+      .then((data: ModelRef[]) => setModels(data))
       .catch(() => {});
   }, [open]);
 

@@ -1,11 +1,11 @@
 import { getChatDir, getProjectModels, getChatSession } from '@/lib/db';
-import { serveRegistry } from '@/lib/opencode-serve-registry';
+import { serveRegistry } from '@/lib/agent2-session-registry';
 import { loggerService } from '@/lib/logger-service';
-import type { OpenCodeServeClient } from './opencode-serve-client';
+import type { Agent2SessionClient } from './agent2-session-client';
 
 export interface VerifySessionResult {
   ok: true;
-  client: OpenCodeServeClient;
+  client: Agent2SessionClient;
   sessionId: string;
 }
 
@@ -72,7 +72,7 @@ export async function createVerifySession(chatId: number): Promise<VerifySession
     return {
       ok: false,
       reason: 'server_start_failed',
-      message: `Failed to start OpenCode server: ${err instanceof Error ? err.message : String(err)}`,
+      message: `Failed to start agent session server: ${err instanceof Error ? err.message : String(err)}`,
     };
   }
 

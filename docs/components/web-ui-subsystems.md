@@ -10,12 +10,12 @@ Inventory of the secondary web-ui subsystems beyond the main project/chat/job fl
 | `auth-service.ts` | `bcrypt.compare` wrapper, exponential login delay (`min(1000 * 2^attempts, 30_000)` ms). |
 | `checkpoint.ts` | `PipelineCheckpoint` read/write to `chatDir/.pipeline-checkpoint.json`. Currently unused by stage handlers (legacy). |
 | `db.ts` | SQLite schema, migrations, all data accessors. 1660 lines. |
-| `docker-manager.ts` | Web-UI-side **orchestrator container** spawner. Toggled by `OPENVELO_CONTAINER_MODE`. Spawns the orchestrator as a sibling container (binds Docker socket, kilo auth/config, temp_data, skills). |
+| `docker-manager.ts` | Web-UI-side **orchestrator container** spawner. Toggled by `OPENVELO_CONTAINER_MODE`. Spawns the orchestrator as a sibling container (binds Docker socket, temp_data, skills). |
 | `global-fetch.ts` | `window.fetch` override that emits `openvelo:forbidden` on HTTP 403. |
 | `job-scheduler.ts` | Push-style `assign_job` dispatcher (legacy/dual-mode — the active dispatch path is the pull-based `getNextRunnableJobs`). |
 | `logger-service.ts` | Per-chat `LoggerService` with `append`, `appendVerbose`, `appendRawSse`, plus per-chat subscribers. |
-| `opencode-serve-client.ts` | HTTP client for the in-process `kilo serve` daemon (~660 lines; filename is legacy). Spawns the `kilo` binary, reads its `listening on http://...` line, connects SSE, and proxies `sendMessage`/`createSession`/`abortSession`/`httpGet`/`httpDelete`. Sets `KILO_YOLO=1` and `OPENCODE_YOLO=1` in the child env. |
-| `opencode-serve-registry.ts` | Per-chat daemon registry with a per-stage session id map. (Legacy filename — registry now stores `kilo serve` daemons.) |
+| `agent2-session-client.ts` | Client for one `agent2 -session-server -port 0 -workdir <chatDir> -allow-path <SKILLS>` child (binary: `AGENT2_BIN` → `components/agent2/bin/agent2` → `agent2` on PATH; `findAgent2Binary()`). Parses the `session-server listening on http://127.0.0.1:<port>` line (15 s timeout), keeps stdin piped so the child exits with web-ui, logs stderr to the chat log. `sendMessage(sessionId, text, { projectId, phase }, skipMainLog?, signal?)` resolves the endpoint with `resolveProjectPhaseEndpoint` (throws `MissingEndpointError` when none is configured), polls `GET /session/{id}/message` to log tool calls (`[READING]`, `[BASH]`, …), and maps aborts to `WorkflowAbortError`. |
+| `agent2-session-registry.ts` | `serveRegistry`: per-chat session-server registry with a per-stage session id map. |
 | `orch-registry.ts` | In-memory `Map<projectId, WebSocket>` + `sendToOrchestrator()` / `isOrchestratorConnected()`. |
 | `session.ts` | Auto-generated JWT secret persisted to `openvelo.session` next to the DB. |
 | `settings.ts` | App settings (title, security, debug SSE) + `SESSION_COOKIE`/`AUTH_MESSAGE`/`COOKIE_MAX_AGE` constants. |
@@ -43,7 +43,7 @@ Inventory of the secondary web-ui subsystems beyond the main project/chat/job fl
 
 ## Models Registry (`src/lib/db.ts` + `src/api/routes/models.ts`)
 
-The `models` table (`provider`, `model_name`) is the gating mechanism for project startup. `POST /api/models/refresh` shells out to `kilo models` (30 s timeout), parses `provider/model` lines, prunes stale rows, and upserts new ones. `POST /api/projects/:id/start` rejects startup if any non-default value for `blueprint_model`, `execution_model`, `review_model`, or `documentation_model` is missing from the table.
+The `models` table (`provider`, `model_name`) is the gating mechanism for project startup. (Legacy: model discovery via `kilo models` was removed; models now come from **Settings → LLM Endpoints**.) `POST /api/projects/:id/start` rejects startup if any non-default value for `blueprint_model`, `execution_model`, `review_model`, or `documentation_model` is missing from the table.
 
 ## Themes (`src/api/routes/themes.ts` + `src/components/theme/`)
 
@@ -82,11 +82,11 @@ See [auth.md](../core/auth.md) for full details.
 - `plan-collecting.md` — stage `collecting`
 - `plan-domain.md` — stage `domain`
 - `plan-requirement-outline.md` — stage `requirement/outline`
-- `plan-requirement-orchestrator.md` — stage `requirement` (orchestrator shell that drives the section runner; the kilo-era replacement for the legacy section prompt)
+- `plan-requirement-orchestrator.md` — stage `requirement` (orchestrator shell for the section runner; currently unused)
 - `plan-requirement-section-runner.md` — stage `requirement/sections`
-- `plan-jobs-discovery.md` — stage `plan` (kilo-era: emits the flat job list)
-- `plan-jobs-orchestrator.md` — stage `plan` (kilo-era: per-job orchestration metadata)
-- `plan-jobs-runner.md` — stage `plan` (kilo-era: per-job runner prompt)
+- `plan-jobs-discovery.md` — stage `plan` (emits the flat job list)
+- `plan-jobs-orchestrator.md` — stage `plan` (per-job orchestration metadata; currently unused)
+- `plan-jobs-runner.md` — stage `plan` (per-job runner prompt)
 - `plan-dependencies.md` — stage `plan/dependencies`
 - `plan-final-assessment.md` — stage `final_assessment`
 - `verify-analysis.md` — stage `verify/analysis`
@@ -96,7 +96,7 @@ See [auth.md](../core/auth.md) for full details.
 Distinct from the orchestrator's own `docker.ts` (which spawns **agent** containers). The web-ui's `dockerManager.spawnOrchestratorContainer(projectId, port, envVars)` launches the orchestrator as a sibling container when `OPENVELO_CONTAINER_MODE === 'true'`:
 
 - Resolves the web-ui's own Docker network via `resolveNetworkMode()` and joins the orchestrator container to it.
-- Bind-mounts the Docker socket (`/var/run/docker.sock` or `\\.\pipe\docker_engine`), the temp_data host path, and the kilo auth/config dirs from the host.
+- Bind-mounts the Docker socket (`/var/run/docker.sock` or `\\.\pipe\docker_engine`), and the temp_data host path.
 - On Windows containers, uses the `docker` CLI fallback (Node.js named-pipe I/O is broken with `ENOTSUP`).
 
 `projects.ts:404-414` toggles between this and the in-process tsx spawn (`spawnOrchestratorProcess`).

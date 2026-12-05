@@ -1,7 +1,7 @@
 import fs from 'fs';
 import path from 'path';
-import { getChatSession, getProject, getChatDir, getProjectModels } from '@/lib/db';
-import { serveRegistry } from '@/lib/opencode-serve-registry';
+import { getChatSession, getProject, getChatDir } from '@/lib/db';
+import { serveRegistry } from '@/lib/agent2-session-registry';
 import { transitionTo } from './index';
 import { loggerService as defaultLoggerService } from '@/lib/logger-service';
 import { parseVerifyResponse as parseResponse } from './verify-response-parser';
@@ -70,15 +70,14 @@ export async function handleVerify(chatId: number): Promise<void> {
 
     const started = await client.ensureStarted().then(() => true).catch(() => null);
     if (!started) {
-      _loggerService.appendVerbose(chatId, 'workflow:verify', `OpenCode session creation failed`);
+      _loggerService.appendVerbose(chatId, 'workflow:verify', `Agent session creation failed`);
       const { errorType } = classifyVerifyError('session_start_failure');
       transitionTo(chatId, 'verify', 'error', { errorType });
       return;
     }
 
-    _loggerService.appendVerbose(chatId, 'workflow:verify', 'OpenCode session created');
+    _loggerService.appendVerbose(chatId, 'workflow:verify', 'Agent session created');
 
-    const models = getProjectModels(project.id);
 
     _loggerService.appendVerbose(chatId, 'workflow:verify', 'Loading verify prompt');
     const existingSession = serveRegistry.getSession(chatId, 'verify');
@@ -135,7 +134,7 @@ export async function handleVerify(chatId: number): Promise<void> {
     _loggerService.appendVerbose(chatId, 'workflow:verify', `Sending verify prompt (${prompt.length} chars)`);
 
     try {
-      const result = await client.sendMessage(sessionId, prompt, models.analyzer_model);
+      const result = await client.sendMessage(sessionId, prompt, { projectId: project.id, phase: 'analyzer' });
       const textPart = result.parts.find((p: { type?: string }) => p.type === 'text');
       const resultText = textPart?.text?.trim() ?? '';
 

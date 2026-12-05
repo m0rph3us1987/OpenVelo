@@ -1,6 +1,5 @@
 import { createServer, type IncomingMessage, type ServerResponse } from 'http';
 import path from 'path';
-import { execSync } from 'child_process';
 import fs from 'fs';
 import net from 'net';
 import { WebSocketServer, WebSocket } from 'ws';
@@ -9,17 +8,20 @@ import cors from 'cors';
 import multer from 'multer';
 import { apiRouter } from './src/api/router';
 import {
-    registerOrchestrator,
-    getOrchestrator,
-    removeOrchestrator,
+    orchestratorRegistry,
+    type OrchestratorLaunch,
 } from './src/lib/orch-registry';
+import { validateOrchestratorMessage, isStaleOrchestratorMessage } from './src/lib/orch-messages';
+import { rootImplementationJob, failedEntry, buildFixJobDescription } from './src/lib/fix-job';
+import { createCredentialRedactor, createRedactedStream, redactDiagnosticValue, credentialsFromUrl } from './src/lib/credential-redaction';
 import { wsManager, WsKeys } from './src/lib/websocket-manager';
 import { stageWsManager, StageWsKeys } from './src/lib/stage-ws-manager';
+import { authenticateBrowserUpgrade as authenticateUpgrade, authorizeBrowserSubscription, type BrowserSubscription } from './src/lib/browser-ws-access';
+import { ResourceAccessError } from './src/lib/resource-access';
 import {
     initDb,
     getProject,
     getJob,
-    getProjectModels,
     markProjectStopped,
     markProjectRunning,
     getRunningJobsByProject,
@@ -34,30 +36,46 @@ import {
     updateJobContainerId,
     setJobStatus,
     setJobStarted,
-    getUiSetting,
-    getUserById,
+
     getChatSession,
     getNextRunnableJobs,
     setJobsRunning,
-    refreshModels,
+    listLlmEndpointSecrets,
     isUserAuthorizedForProject,
     updateJob,
     resetJob,
     insertLocalJob,
     getDb,
+    seedSystemWorkflows,
 } from './src/lib/db';
-import { verifyJwt } from './src/lib/auth';
-import { getSessionSecret } from './src/lib/session';
+import { buildJobDispatch } from './src/lib/job-dispatch';
+
 import type { User, JobStatus } from './src/lib/types';
 import { resolvePendingStateRequest } from './src/lib/job-state';
 import { resolvePendingAgentStatusRequest } from './src/lib/agent-status';
 import { assertGbfsInstalled } from './src/lib/gbfs-check';
+import { findAgent2Binary } from './src/lib/agent2-session-client';
+import { buildOrchestratorConfig } from './src/lib/orchestrator-config';
+import { formatReachableAddresses } from './src/lib/network-addresses';
 
 // ── gbfs availability check ──────────────────────────────────────────────────
 // gbfs is a hard runtime dependency: every code path that talks to the
 // orchestrator / agent / tester ends up needing it. Fail fast at startup
 // rather than letting a missing binary surface deep inside a workflow.
 assertGbfsInstalled('web-ui');
+
+// ── agent2 availability check ────────────────────────────────────────────────
+// The planning/verify stages run on the agent2 session server. Not fatal:
+// everything else works without it.
+{
+    const agent2Bin = findAgent2Binary();
+    if (agent2Bin) {
+        console.log(`[startup] agent2 OK (${agent2Bin})`);
+    } else {
+        console.warn('[startup] WARNING: agent2 binary not found — planning/verify chats will not work. '
+            + 'Build it with `npm run build:agent2`, put `agent2` on PATH, or set AGENT2_BIN.');
+    }
+}
 
 function parseSqliteDate(dateStr: string | null | undefined): Date | null {
     if (!dateStr) return null;
@@ -101,6 +119,12 @@ const port = parseInt(process.env.PORT || '3000', 10);
 
 // Ensure DB is initialised before handling any requests
 initDb();
+try {
+    const seeded = seedSystemWorkflows();
+    console.log(`[startup] Seeded system workflows: ${seeded.join(', ') || '(none)'}`);
+} catch (err) {
+    console.warn('[startup] Seeding system workflows failed:', err);
+}
 
 // Reset any RUNNING chat sessions left over from a previous server run
 const staleChatSessions = resetAllRunningChatSessions();
@@ -156,7 +180,7 @@ server.timeout = 0;
 server.keepAliveTimeout = 0;
 
 const wss = new WebSocketServer({ noServer: true });
-const orchWss = new WebSocketServer({ noServer: true });
+const orchWss = new WebSocketServer({ noServer: true, maxPayload: 2 * 1024 * 1024 });
 
 server.on('upgrade', async (req, socket, head) => {
     // console.log(`[UPGRADE] ${req.method} ${req.url}`);
@@ -166,13 +190,19 @@ server.on('upgrade', async (req, socket, head) => {
     const query = Object.fromEntries(url.searchParams) as Record<string, string>;
 
     if (pathname === '/api/orchestrator/ws') {
-        // Orchestrator operates as an internal backend service without user session cookies
+        const launch = orchestratorRegistry.authenticate(url.searchParams, req.headers.authorization);
+        if (!launch || !getProject(launch.projectId)) {
+            socket.write('HTTP/1.1 401 Unauthorized\r\nConnection: close\r\n\r\n');
+            socket.destroy();
+            return;
+        }
         try {
             orchWss.handleUpgrade(req, socket, head, (ws) => {
-                handleOrchestratorConnection(ws, query);
+                handleOrchestratorConnection(ws, launch);
             });
         } catch (err) {
-            console.error('[UPGRADE] orchWss.handleUpgrade error:', err);
+            console.error('[UPGRADE] Orchestrator upgrade failed');
+            socket.destroy();
         }
         return;
     }
@@ -185,11 +215,20 @@ server.on('upgrade', async (req, socket, head) => {
         return;
     }
 
-    if (pathname === '/ws') {
-        const chatId = parseInt(String(query.chatId ?? '0'));
-        const projectId = parseInt(String(query.projectId ?? '0'));
-        const jobId = parseInt(String(query.jobId ?? '0'));
-        if (!chatId && !projectId && !jobId) { socket.destroy(); return; }
+    let subscription: BrowserSubscription;
+    try {
+        subscription = authorizeBrowserSubscription(url, user);
+    } catch (err) {
+        const status = err instanceof ResourceAccessError ? err.status : 500;
+        socket.write(`HTTP/1.1 ${status} Rejected\r\nConnection: close\r\n\r\n`);
+        socket.destroy();
+        return;
+    }
+
+    if (subscription.kind === 'project' || subscription.kind === 'chat' || subscription.kind === 'job') {
+        const chatId = subscription.kind === 'chat' ? subscription.id : 0;
+        const projectId = subscription.kind === 'project' ? subscription.id : 0;
+        const jobId = subscription.kind === 'job' ? subscription.id : 0;
 
         socket.on('error', (err) => {
             console.error('[WS] Socket error before upgrade:', err.message);
@@ -212,10 +251,9 @@ server.on('upgrade', async (req, socket, head) => {
                 ws.close();
             }
         });
-    } else if (pathname.startsWith('/ws/stage/')) {
-        const stage = pathname.replace('/ws/stage/', '');
-        const chatId = parseInt(String(query.chatId ?? '0'));
-        if (!chatId) { socket.destroy(); return; }
+    } else if (subscription.kind === 'stage') {
+        const stage = subscription.stage;
+        const chatId = subscription.id;
 
         socket.on('error', (err) => {
             console.error('[StageWS] Socket error before upgrade:', err.message);
@@ -243,14 +281,8 @@ server.on('upgrade', async (req, socket, head) => {
                 ws.close();
             }
         });
-    } else if (pathname.startsWith('/api/vnc/')) {
-        const jobId = parseInt(pathname.replace('/api/vnc/', '').split('/')[0] || '0', 10);
-        if (!jobId) {
-            console.log('[VNC] Rejecting upgrade: missing jobId');
-            socket.write('HTTP/1.1 400 Bad Request\r\n\r\n');
-            socket.destroy();
-            return;
-        }
+    } else if (subscription.kind === 'vnc') {
+        const jobId = subscription.id;
         socket.on('error', (err) => {
             console.error('[VNC] Socket error before upgrade:', err.message);
         });
@@ -260,17 +292,13 @@ server.on('upgrade', async (req, socket, head) => {
     }
 });
 
-server.listen(port, '0.0.0.0', () => {
-    console.log(`> OpenVelo web-ui ready on http://0.0.0.0:${port}`);
-    // Refresh models once on startup
-    try {
-        console.log('[startup] Refreshing available models...');
-        const output = execSync('kilo models', { encoding: 'utf-8', timeout: 30000 });
-        refreshModels(output);
-        console.log('[startup] Models refreshed successfully.');
-    } catch (err) {
-        console.error('[startup] Failed to refresh models on startup:', err);
-    }
+// Binds every interface by default so the Web-UI is reachable from other
+// machines on the network. Set OPENVELO_BIND_HOST to pin a specific address
+// (e.g. 127.0.0.1 to keep the API loopback-only).
+const bindHost = process.env.OPENVELO_BIND_HOST || '0.0.0.0';
+server.listen(port, bindHost, () => {
+    console.log(`> OpenVelo web-ui ready (bound to ${bindHost}:${port})`);
+    console.log(formatReachableAddresses(bindHost, port));
 });
 
 // Graceful shutdown — stop accepting new connections and exit cleanly on Ctrl+C
@@ -282,30 +310,6 @@ function shutdown(sig: string): void {
     });
     // Force exit after 5s if graceful shutdown hangs
     setTimeout(() => { console.error('[shutdown] Force exiting.'); process.exit(1); }, 5000);
-}
-
-async function authenticateUpgrade(req: IncomingMessage): Promise<User | null> {
-    const securityEnabled = getUiSetting('security_enabled') === 'true';
-    if (!securityEnabled) {
-        return { id: 0, username: 'system', role: 'admin', enabled: true } as User;
-    }
-
-    const cookieHeader = req.headers.cookie ?? '';
-    const cookies = cookieHeader.split(';').map(c => c.trim().split('='));
-    const tokenEntry = cookies.find(([k]) => k === 'openvelo-token');
-    const token = tokenEntry?.[1];
-
-    if (!token) return null;
-
-    try {
-        const secret = getSessionSecret();
-        const payload = await verifyJwt(token, secret);
-        const user = getUserById(payload.userId);
-        if (!user || !user.enabled) return null;
-        return user;
-    } catch {
-        return null;
-    }
 }
 
 process.on('SIGINT', () => shutdown('SIGINT'));
@@ -329,44 +333,60 @@ function startHeartbeat(ws: WebSocket, onDead: () => void): ReturnType<typeof se
 }
 
 // -- Orchestrator connection handler
-function handleOrchestratorConnection(ws: WebSocket, query: Record<string, string>): void {
-    const projectId = parseInt(String(query.projectId ?? '0'));
-    if (!projectId) { ws.close(1008, 'projectId required'); return; }
+function handleOrchestratorConnection(ws: WebSocket, launch: OrchestratorLaunch): void {
+    const { projectId } = launch;
+    if (!orchestratorRegistry.attach(launch, ws)) { ws.close(1008, 'Admission denied'); return; }
+    let helloReceived = false;
+    const secrets = new Set<string>([launch.token]);
+    const redact = (text: string) => {
+        const project = getProject(projectId);
+        if (project?.repo_pat) secrets.add(project.repo_pat);
+        // Endpoint secrets reach agents via llm_phases; scrub them from echoed output.
+        try { for (const secret of listLlmEndpointSecrets()) secrets.add(secret); } catch { /* ignore */ }
+        for (const secret of credentialsFromUrl(project?.repo_url ?? '')) secrets.add(secret);
+        return createCredentialRedactor([...secrets])(text);
+    };
+    const logStreams = new Map<string, ReturnType<typeof createRedactedStream>>();
 
     console.log(`[ORCH] Orchestrator connected for project ${projectId}`);
 
-    registerOrchestrator(projectId, ws);
-
     const heartbeat = startHeartbeat(ws, () => {
-        console.warn(`[ORCH] Heartbeat failed for project ${projectId} -- treating as dead.`);
-        handleOrchestratorDeath(projectId);
+        clearInterval(heartbeat);
+        orchestratorRegistry.detach(launch, ws);
     });
 
     ws.on('message', (raw: Buffer) => {
-        let data: Record<string, unknown>;
-        try { data = JSON.parse(raw.toString()); } catch { return; }
+        if (!orchestratorRegistry.current(launch, ws) || ws.readyState !== WebSocket.OPEN) return;
+        if (!getProject(projectId)) { orchestratorRegistry.revoke(launch); return; }
+        let parsed: unknown;
+        try { parsed = JSON.parse(raw.toString()); } catch { ws.close(1008, 'Invalid message'); return; }
+        if (!validateOrchestratorMessage(parsed, projectId, getJob)) {
+            if (helloReceived && isStaleOrchestratorMessage(parsed, projectId, getJob)) return;
+            ws.close(1008, 'Invalid message'); return;
+        }
+        const data = redactDiagnosticValue(parsed, redact);
+        if (!helloReceived && data.type !== 'hello') { ws.close(1008, 'Hello required'); return; }
 
         const type = data.type as string;
         if (type !== 'log' && type !== 'job_log_chunk') console.log(`[ORCH] Message from project ${projectId}: type=${type}`);
 
         try {
         if (type === 'hello') {
+            if (helloReceived) { ws.close(1008, 'Duplicate hello'); return; }
+            helloReceived = true;
             const project = getProject(projectId);
             if (project) {
-              const models = getProjectModels(projectId);
-              const config = {
-                ...project,
-                execution_model: models.execution_model,
-                blueprint_model: models.blueprint_model,
-                review_model: models.review_model,
-                documentation_model: models.documentation_model,
-              };
+              // Contains provider API keys (llm_phases) — never log it.
+              const config = buildOrchestratorConfig(projectId);
               ws.send(JSON.stringify({ type: 'configure', config }));
             } else {
                 console.error(`[ORCH] Project ${projectId} not found in DB — cannot send configure`);
+                orchestratorRegistry.revoke(launch);
+                return;
             }
             // Reset any stale RUNNING jobs from a previous crash
-            const staleJobs = getRunningJobsByProject(projectId);
+            const staleJobs = launch.initialized ? [] : getRunningJobsByProject(projectId);
+            launch.initialized = true;
             for (const job of staleJobs) {
                 setJobStatus(job.id, 'PENDING');
                 updateJobContainerId(job.id, null);
@@ -377,37 +397,32 @@ function handleOrchestratorConnection(ws: WebSocket, query: Record<string, strin
         }
 
         if (type === 'ready') {
-            // No-op in pull model - orchestrator polls via get_next_jobs
+            orchestratorRegistry.markReady(launch, ws);
         }
 
         if (type === 'get_next_jobs') {
-            const count = (data.count as number) || 1;
+            if (!launch.ready) return;
+            const count = data.count as number;
             const jobs = getNextRunnableJobs(projectId, count);
             if (jobs.length > 0) {
                 const jobIds = jobs.map(j => j.id);
                 setJobsRunning(jobIds);
             }
-            const project = getProject(projectId);
-            const implementerImage = project?.docker_image || 'openvelo-agent:linux';
-            const testerImage = project?.docker_image_tester || 'openvelo-tester:linux';
-            const jobsWithDispatch = jobs.map((j) => {
-                const jobType = j.type === 'test' ? 'test' : 'implementation';
-                return {
-                    id: j.id,
-                    title: j.title,
-                    description: j.description,
-                    retry_count: j.retry_count,
-                    type: jobType,
-                    docker_image: jobType === 'test' ? testerImage : implementerImage,
-                    passed_tests: (j as any).passed_tests || null,
-                };
-            });
+            const jobsWithDispatch = buildJobDispatch(getProject(projectId), jobs);
             ws.send(JSON.stringify({ type: 'job_list', jobs: jobsWithDispatch }));
         }
 
         if (type === 'job_update') {
             const jobId = data.jobId as number;
             const status = data.status as string;
+
+            if (['COMPLETED', 'FAILED', 'STOPPED', 'PENDING'].includes(status)) {
+                for (const logType of ['stdout', 'stderr']) {
+                    const key = `${jobId}:${logType}`;
+                    logStreams.get(key)?.flush();
+                    logStreams.delete(key);
+                }
+            }
 
             if (status === 'RUNNING') {
                 if (data.containerId) {
@@ -460,9 +475,8 @@ function handleOrchestratorConnection(ws: WebSocket, query: Record<string, strin
                 if (completedJob && completedJob.type === 'test' && data.verdict === 'fail') {
                     console.log(`[ORCH-HEAL] Test job ${jobId} failed. Spawning implementation fix job.`);
                     
-                    // Find the original implementation job
-                    const implJobId = completedJob.implements_job_id;
-                    const implJob = implJobId ? getJob(implJobId) : null;
+                    // Find the original feature job (through earlier fix jobs)
+                    const implJob = rootImplementationJob(completedJob, getJob);
 
                     // Determine name of new implementation job (numeric versioning: e.g., Job 1.00 -> Job 1.01)
                     let baseTitle = implJob ? implJob.title : completedJob.title.replace(/^Test:\s*/i, '');
@@ -494,12 +508,26 @@ function handleOrchestratorConnection(ws: WebSocket, query: Record<string, strin
 
                     const newTitle = `${baseTitle} ${newSuffix}`;
 
-                    // Create Implementation Job A-A with failed verdict summary as instructions
-                    const newImplJob = insertLocalJob(completedJob.project_id, {
+                    // Create the fix job. Its agent starts fresh, so the
+                    // description carries the feature's requirements, the
+                    // failing scenario, the tester's report and the test plan.
+                    const previousFixes = implJob
+                        ? db.prepare(
+                            "SELECT id, title FROM jobs WHERE project_id = ? AND type = 'implementation' AND implements_job_id = ? ORDER BY id"
+                        ).all(projectId, implJob.id) as { id: number; title: string }[]
+                        : [];
+                    const newImplJob = insertLocalJob(projectId, {
                         title: newTitle,
-                        description: data.summary || 'Fix negative verdict from test run.',
+                        description: buildFixJobDescription({
+                            rootImpl: implJob,
+                            testJob: completedJob,
+                            entry: failedEntry(data.passed_tests as string | undefined),
+                            summary: data.summary as string | undefined,
+                            previousFixes,
+                        }),
                         dependsOn: [],
                         type: 'implementation',
+                        implements_job_id: implJob?.id ?? null,
                     });
 
                     // Make original Test Job A depend on Implementation Job A-A and reset it to PENDING
@@ -561,6 +589,28 @@ function handleOrchestratorConnection(ws: WebSocket, query: Record<string, strin
 
         if (type === 'job_retry') {
             const jobId = data.jobId as number;
+            const currentJob = getJob(jobId);
+            
+            // If this is a test job that was already reset by self-healing to depend on a new implementation fix job,
+            // do NOT retry/reschedule the test job directly right now. The test job will run automatically once the
+            // implementation fix job completes.
+            if (currentJob && currentJob.type === 'test' && currentJob.depends_on) {
+                let predecessorIds: string[] = [];
+                try { predecessorIds = JSON.parse(currentJob.depends_on); } catch { predecessorIds = [currentJob.depends_on]; }
+                if (predecessorIds.length > 0) {
+                    const db = getDb();
+                    const placeholders = predecessorIds.map(() => '?').join(',');
+                    const uncompletedCount = (db.prepare(
+                        `SELECT COUNT(*) as cnt FROM jobs WHERE id IN (${placeholders}) AND status != 'COMPLETED'`
+                    ).get(...predecessorIds) as { cnt: number }).cnt;
+
+                    if (uncompletedCount > 0) {
+                        console.log(`[ORCH] Job ${jobId} has uncompleted dependencies (${predecessorIds.join(',')}). Ignoring job_retry.`);
+                        return;
+                    }
+                }
+            }
+
             const project = getProject(projectId);
             const maxRetries = project?.max_retries ?? 3;
             const newCount = incrementJobRetry(jobId);
@@ -596,14 +646,18 @@ function handleOrchestratorConnection(ws: WebSocket, query: Record<string, strin
 
         if (type === 'job_log_chunk') {
             const jobId = data.jobId as number;
-            const chunk = data.chunk as string;
             const logType = data.logType as string || 'stdout';
-            wsManager.broadcast(WsKeys.jobKey(jobId), {
-                type: 'chunk',
-                chunk,
-                logType,
-                timestamp: new Date().toISOString()
-            });
+            const key = `${jobId}:${logType}`;
+            let stream = logStreams.get(key);
+            if (!stream) {
+                stream = createRedactedStream(redact, chunk => {
+                    if (orchestratorRegistry.current(launch, ws) && getJob(jobId)?.project_id === projectId) {
+                        wsManager.broadcast(WsKeys.jobKey(jobId), { type: 'chunk', chunk, logType, timestamp: new Date().toISOString() });
+                    }
+                });
+                logStreams.set(key, stream);
+            }
+            stream.write(parsed.chunk as string);
         }
 
         if (type === 'job_state') {
@@ -635,49 +689,22 @@ function handleOrchestratorConnection(ws: WebSocket, query: Record<string, strin
         }
 
         if (type === 'goodbye') {
-            // Reset any still-RUNNING jobs to PENDING before removing the orchestrator
-            const runningJobs = getRunningJobsByProject(projectId);
-            for (const job of runningJobs) {
-                setJobStatus(job.id, 'PENDING');
-                updateJobContainerId(job.id, null);
-            }
-            removeOrchestrator(projectId);
-            wsManager.broadcast(WsKeys.projectKey(projectId), {
-                type: 'orchestrator_stopped',
-                projectId,
-                timestamp: new Date().toISOString(),
-            });
+            orchestratorRegistry.revoke(launch);
         }
         } catch (err) {
-            console.error(`[ORCH] Error processing message type=${type} for project ${projectId}:`, err);
+            console.error(`[ORCH] Error processing message type=${type} for project ${projectId}`);
         }
     });
 
     ws.on('close', () => {
         clearInterval(heartbeat);
-        if (getOrchestrator(projectId) === ws) {
-            console.log(`[ORCH] Orchestrator for project ${projectId} disconnected unexpectedly.`);
-            handleOrchestratorDeath(projectId);
-        }
+        for (const stream of logStreams.values()) stream.flush();
+        logStreams.clear();
+        orchestratorRegistry.detach(launch, ws);
     });
 
     ws.on('error', (err) => {
-        console.error(`[ORCH] Error for project ${projectId}:`, (err as Error).message);
-    });
-}
-
-function handleOrchestratorDeath(projectId: number): void {
-    removeOrchestrator(projectId);
-    markProjectStopped(projectId);
-    const runningJobs = getRunningJobsByProject(projectId);
-    for (const job of runningJobs) {
-        setJobStatus(job.id, 'PENDING');
-        updateJobContainerId(job.id, null);
-    }
-    wsManager.broadcast(WsKeys.projectKey(projectId), {
-        type: 'orchestrator_stopped',
-        projectId,
-        timestamp: new Date().toISOString(),
+        if (orchestratorRegistry.current(launch, ws)) console.error(`[ORCH] Socket error for project ${projectId}`);
     });
 }
 
@@ -700,7 +727,7 @@ function resolveVncDialHost(): string {
     return '127.0.0.1';
 }
 
-function rejectVncUpgrade(socket: import('net').Socket, status: number, reason: string): void {
+function rejectVncUpgrade(socket: import('stream').Duplex, status: number, reason: string): void {
     const reasonText = reason.replace(/[\r\n]/g, ' ');
     socket.write(`HTTP/1.1 ${status} ${reasonText}\r\nConnection: close\r\n\r\n`);
     socket.destroy();
@@ -708,7 +735,7 @@ function rejectVncUpgrade(socket: import('net').Socket, status: number, reason: 
 
 function handleVncUpgrade(
     req: IncomingMessage,
-    socket: import('net').Socket,
+    socket: import('stream').Duplex,
     head: Buffer,
     jobId: number,
     user: User,

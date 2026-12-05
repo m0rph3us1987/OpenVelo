@@ -14,8 +14,7 @@ export const INITIAL_VALIDATION_STEPS: ValidationStep[] = [
   { id: 'name', label: 'Project Name Availability', status: 'pending', tab: 'general', fieldId: 'name' },
   { id: 'port', label: 'Port Availability', status: 'pending', tab: 'general', fieldId: 'port' },
   { id: 'models', label: 'Model Configuration', status: 'pending', tab: 'models', fieldId: 'default_model' },
-  { id: 'docker', label: 'Docker Image Implementer', status: 'pending', tab: 'execution', fieldId: 'docker_image' },
-  { id: 'docker_tester', label: 'Docker Image Tester', status: 'pending', tab: 'execution', fieldId: 'docker_image_tester' },
+  { id: 'docker', label: 'Agent Docker Image', status: 'pending', tab: 'execution', fieldId: 'docker_image' },
   { id: 'repo_clone', label: 'Repository Clone', status: 'pending', tab: 'repo', fieldId: 'repo_url' },
 ];
 
@@ -23,8 +22,7 @@ export const EDIT_VALIDATION_STEPS: ValidationStep[] = [
   { id: 'name', label: 'Project Name Availability', tab: 'general', fieldId: 'name', relevantFields: ['name'] },
   { id: 'port', label: 'Port Availability', tab: 'general', fieldId: 'port', relevantFields: ['port'] },
   { id: 'models', label: 'Model Configuration', tab: 'models', fieldId: 'default_model', relevantFields: ['default_model', 'execution_model', 'analyzer_model', 'chat_model', 'requirement_model', 'planning_model', 'blueprint_model', 'review_model', 'documentation_model'] },
-  { id: 'docker', label: 'Docker Image Implementer', tab: 'execution', fieldId: 'docker_image', relevantFields: ['docker_image'] },
-  { id: 'docker_tester', label: 'Docker Image Tester', tab: 'execution', fieldId: 'docker_image_tester', relevantFields: ['docker_image_tester'] },
+  { id: 'docker', label: 'Agent Docker Image', tab: 'execution', fieldId: 'docker_image', relevantFields: ['docker_image'] },
   { id: 'repo_clone', label: 'Repository Clone', tab: 'repo', fieldId: 'repo_url', relevantFields: ['repo_url', 'repo_pat', 'staging_branch'] },
 ];
 
@@ -35,10 +33,11 @@ export function projectToFormData(project: Project): ProjectFormData {
     port: project.port,
     repo_host: project.repo_host || 'github',
     repo_url: project.repo_url,
-    repo_pat: project.repo_pat || '',
+    repo_pat: '',
     docker_image: project.docker_image,
-    docker_image_tester: project.docker_image_tester,
-    backend: project.backend,
+    coder_workflow_id: project.coder_workflow_id ?? null,
+    tester_workflow_id: project.tester_workflow_id ?? null,
+    reasoning_overrides: { ...(project.reasoning_overrides ?? {}) },
     default_model: project.default_model ?? '',
     execution_model: project.execution_model ?? '',
     analyzer_model: project.analyzer_model ?? '',
@@ -53,10 +52,21 @@ export function projectToFormData(project: Project): ProjectFormData {
     staging_branch: project.staging_branch,
     poll_interval: project.poll_interval,
     agent_max_timeout: project.agent_max_timeout,
+    agent_cmd_timeout: project.agent_cmd_timeout ?? 1800,
     max_parallel_jobs: project.max_parallel_jobs,
     max_retries: project.max_retries ?? 3,
     agent_max_retries: project.agent_max_retries ?? 3,
     remove_deleted_containers: (project.remove_deleted_containers ?? 1) === 1,
+    allow_docker: (project.allow_docker ?? 0) === 1,
+  };
+}
+
+export function projectRequestData(data: ProjectFormData, validationOnly = false) {
+  const { repo_pat, password, ...fields } = data;
+  return {
+    ...fields,
+    ...(!validationOnly && repo_pat ? { repo_pat } : {}),
+    ...(!validationOnly && password ? { password } : {}),
   };
 }
 
@@ -95,7 +105,7 @@ export async function runProjectCloneStep(
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({
       repo_url: data.repo_url,
-      repo_pat: data.repo_pat,
+      ...(data.repo_pat ? { repo_pat: data.repo_pat } : {}),
       repo_host: data.repo_host,
       staging_branch: data.staging_branch,
     }),
@@ -163,18 +173,20 @@ async function pollForCloneCompletion(
   const deadline = Date.now() + 5 * 60_000;
   while (Date.now() < deadline) {
     await new Promise((r) => setTimeout(r, 1000));
+    let data;
     try {
       const res = await fetch(`/api/projects/${projectId}/clone_repo/status`);
       if (!res.ok) continue;
-      const data = await res.json();
-      if (data.jobId && data.jobId !== jobId) continue;
-      if (data.message) handlers.onProgress?.(data.message);
-      if (!data.running) {
-        if (data.error) throw new Error(data.error);
-        return;
-      }
+      data = await res.json();
     } catch {
       // network blip — keep polling until the deadline
+      continue;
+    }
+    if (data.jobId && data.jobId !== jobId) continue;
+    if (data.message) handlers.onProgress?.(data.message);
+    if (!data.running) {
+      if (data.error) throw new Error(data.error);
+      return;
     }
   }
   throw new Error('Timed out waiting for repository clone to complete');
@@ -193,7 +205,7 @@ export async function runCreateValidation(
       const res = await fetch('/api/projects/validate', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ ...data, step: step.id }),
+        body: JSON.stringify({ ...projectRequestData(data, true), step: step.id }),
       });
       const result = await res.json();
       if (result.success) {
@@ -214,7 +226,7 @@ export async function runCreateValidation(
     const createRes = await fetch('/api/projects', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(data),
+      body: JSON.stringify(projectRequestData(data)),
     });
     if (!createRes.ok) {
       const errData = await createRes.json().catch(() => ({}));
@@ -296,7 +308,7 @@ export async function runUpdateValidation(
       const updateRes = await fetch(`/api/projects/${project.id}`, {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(data),
+        body: JSON.stringify(projectRequestData(data)),
       });
       if (updateRes.ok) {
         handlers.onComplete(project);
@@ -320,7 +332,7 @@ export async function runUpdateValidation(
       const res = await fetch('/api/projects/validate', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ ...data, id: project.id, step: step.id }),
+        body: JSON.stringify({ ...projectRequestData(data, true), id: project.id, step: step.id }),
       });
       const result = await res.json();
       if (result.success) {
@@ -340,7 +352,7 @@ export async function runUpdateValidation(
     const updateRes = await fetch(`/api/projects/${project.id}`, {
       method: 'PUT',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(data),
+      body: JSON.stringify(projectRequestData(data)),
     });
     if (!updateRes.ok) {
       const updateResult = await updateRes.json().catch(() => ({}));

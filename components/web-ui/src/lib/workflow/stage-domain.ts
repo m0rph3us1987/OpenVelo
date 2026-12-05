@@ -1,8 +1,8 @@
 import fs from 'fs';
 import path from 'path';
-import { getChatSession, getProject, getChatDir, getChatMessages, getProjectModels, deleteDomainsByChatId, insertDomain, insertDomainQuestion } from '@/lib/db';
-import { serveRegistry } from '@/lib/opencode-serve-registry';
-import { WorkflowAbortError } from '@/lib/opencode-serve-client';
+import { getChatSession, getProject, getChatDir, getChatMessages, deleteDomainsByChatId, insertDomain, insertDomainQuestion } from '@/lib/db';
+import { serveRegistry } from '@/lib/agent2-session-registry';
+import { WorkflowAbortError } from '@/lib/agent2-session-client';
 import { transitionTo, getWorkflowSignal } from './index';
 import { stageWsManager } from '@/lib/stage-ws-manager';
 import { getSkillsDir } from '@/lib/skills';
@@ -119,11 +119,10 @@ async function handlePlan(chatId: number): Promise<void> {
     .replace(/{REPO_CONTEXT}/g, repoContext)
     .replace(/{CHAT_QA}/g, chatQA);
 
-  const models = getProjectModels(project.id);
   console.log(`[workflow:domain:plan] Sending prompt to LLM`);
 
   try {
-    await client.sendMessage(sessionId, prompt, models.chat_model, false, signal);
+    await client.sendMessage(sessionId, prompt, { projectId: project.id, phase: 'chat' }, false, signal);
 
     const domainPlanPath = path.join(chatDir, 'domain_plan.json');
 

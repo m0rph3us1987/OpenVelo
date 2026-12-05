@@ -3,7 +3,14 @@ import path from 'path';
 import { execFileSync, spawn } from 'child_process';
 import { wsManager, WsKeys } from './websocket-manager';
 import { getChatDir, getChatSession } from './db';
-import type { Project } from './types';
+import type { InternalProject as Project } from './types';
+import { createRedactedStream, credentialsFromUrl, redactDiagnosticValue } from './credential-redaction';
+import { diagnosticRedactor, redactDiagnostic } from './diagnostic-redaction';
+
+const cloneRedactors = new Map<number, (text: string) => string>();
+function redactClone(projectId: number, text: string): string {
+  return (cloneRedactors.get(projectId) ?? redactDiagnostic)(text);
+}
 
 export interface RepoCloneSettings {
   repoUrl: string;
@@ -70,12 +77,13 @@ export function getProjectRepoLogPath(projectId: number): string {
 }
 
 function appendLog(projectId: number, line: string): void {
+  line = redactClone(projectId, line);
   const logPath = getProjectRepoLogPath(projectId);
   try {
     fs.mkdirSync(path.dirname(logPath), { recursive: true });
     fs.appendFileSync(logPath, `[${new Date().toISOString()}] ${line}\n`, 'utf8');
   } catch (err) {
-    console.error(`[repo-clone] failed to write log for project ${projectId}:`, err);
+    console.error(`[repo-clone] failed to write log for project ${projectId}:`, redactClone(projectId, String(err)));
   }
   console.log(`[repo-clone project=${projectId}] ${line}`);
 }
@@ -104,7 +112,19 @@ function runGit(
   envOverrides?: NodeJS.ProcessEnv
 ): Promise<void> {
   return new Promise((resolve, reject) => {
-    appendLog(projectId, `${label}: git ${args.join(' ')} (cwd=${cwd})`);
+    // Chat Git operations also reuse origins saved before the current PAT.
+    let originSecrets: string[] = [];
+    try {
+      if (args[0] !== 'clone') {
+        const origin = execFileSync('git', ['config', '--get', 'remote.origin.url'], {
+          cwd, encoding: 'utf8', timeout: 5000, stdio: ['ignore', 'pipe', 'pipe'],
+        }).trim();
+        originSecrets = credentialsFromUrl(origin);
+      }
+    } catch { /* Fresh clones have no origin yet. */ }
+    const redactKnown = diagnosticRedactor([...originSecrets, ...args.flatMap(credentialsFromUrl)]);
+    const redact = (text: string) => redactKnown(redactClone(projectId, text));
+    appendLog(projectId, redact(`${label}: git ${args.join(' ')} (cwd=${cwd})`));
     const proc = spawn('git', args, {
       cwd,
       stdio: ['ignore', 'pipe', 'pipe'],
@@ -113,22 +133,30 @@ function runGit(
 
     let stderr = '';
     let stdout = '';
-    proc.stdout?.on('data', (chunk) => {
-      stdout += chunk.toString();
+    const out = createRedactedStream(redact, (line) => {
+      appendLog(projectId, `${label} stdout: ${line.trimEnd()}`);
+      stdout = (stdout + line).slice(-8192);
     });
-    proc.stderr?.on('data', (chunk) => {
-      stderr += chunk.toString();
+    const error = createRedactedStream(redact, (line) => {
+      appendLog(projectId, `${label} stderr: ${line.trimEnd()}`);
+      stderr = (stderr + line).slice(-8192);
     });
+    proc.stdout?.setEncoding('utf8');
+    proc.stderr?.setEncoding('utf8');
+    proc.stdout?.on('data', (chunk: string) => out.write(chunk));
+    proc.stderr?.on('data', (chunk: string) => error.write(chunk));
 
     proc.on('error', (err) => {
-      reject(err);
+      out.flush();
+      error.flush();
+      reject(new Error(redact(String(err))));
     });
 
     proc.on('close', (code) => {
-      if (stdout.trim()) appendLog(projectId, `${label} stdout: ${stdout.trim()}`);
-      if (stderr.trim()) appendLog(projectId, `${label} stderr: ${stderr.trim()}`);
+      out.flush();
+      error.flush();
       if (code !== 0) {
-        reject(new Error(`git ${args.join(' ')} exited with code ${code}: ${stderr.trim() || stdout.trim()}`));
+        reject(new Error(redact(`git ${args.join(' ')} exited with code ${code}: ${stderr.trim() || stdout.trim()}`)));
         return;
       }
       resolve();
@@ -144,6 +172,7 @@ export function getCloneJobStatus(projectId: number): CloneJobStatus | null {
 }
 
 function setStatus(status: CloneJobStatus): void {
+  status = redactDiagnosticValue(status, (text) => redactClone(status.projectId, text));
   activeJobs.set(status.projectId, status);
   wsManager.broadcast(WsKeys.projectKey(status.projectId), statusToMessage(status));
 }
@@ -156,6 +185,7 @@ function emitUpdate(
 ): void {
   const existing = activeJobs.get(projectId);
   if (!existing) return;
+  if (message !== undefined) message = redactClone(projectId, message);
   existing.stage = stage;
   if (message !== undefined) existing.message = message;
   wsManager.broadcast(WsKeys.projectKey(projectId), {
@@ -173,6 +203,7 @@ function emitComplete(
   status: 'success' | 'error',
   payload: { error?: string; branch?: string }
 ): void {
+  payload = redactDiagnosticValue(payload, (text) => redactClone(projectId, text));
   const existing = activeJobs.get(projectId);
   if (existing) {
     existing.running = false;
@@ -195,7 +226,7 @@ function emitComplete(
     if (activeJobs.get(projectId)?.jobId === jobId) {
       activeJobs.delete(projectId);
     }
-  }, 30_000);
+  }, 30_000).unref();
 }
 
 function statusToMessage(status: CloneJobStatus): Record<string, unknown> {
@@ -224,6 +255,10 @@ export function startOrAttachCloneJob(
   const jobId = `clone-${projectId}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
   const controller = new AbortController();
   controllers.set(projectId, controller);
+  cloneRedactors.set(projectId, diagnosticRedactor([
+    settings.repoPat, ...credentialsFromUrl(settings.repoUrl),
+    ...credentialsFromUrl(getStoredRepoUrl(projectId) || ''),
+  ]));
 
   const status: CloneJobStatus = {
     jobId,
@@ -265,6 +300,18 @@ async function runCloneWorker(
 
     const alreadyCloned = isProjectRepoCloned(projectId);
     const storedUrl = alreadyCloned ? getStoredRepoUrl(projectId) : null;
+    if (alreadyCloned) {
+      // An old origin can carry a different token from the current settings.
+      try {
+        const origin = execFileSync('git', ['config', '--get', 'remote.origin.url'], {
+          cwd: repoDir, encoding: 'utf8', timeout: 5000, stdio: ['ignore', 'pipe', 'pipe'],
+        }).trim();
+        cloneRedactors.set(projectId, diagnosticRedactor([
+          settings.repoPat, ...credentialsFromUrl(settings.repoUrl),
+          ...credentialsFromUrl(storedUrl || ''), ...credentialsFromUrl(origin),
+        ]));
+      } catch { /* No origin: Git will report a redacted operation error. */ }
+    }
     const urlMatches = alreadyCloned && storedUrl === settings.repoUrl;
 
     if (alreadyCloned && !urlMatches) {
@@ -307,6 +354,7 @@ async function runCloneWorker(
     emitComplete(projectId, jobId, 'error', { error: message });
   } finally {
     clearController(projectId);
+    cloneRedactors.delete(projectId);
   }
 }
 

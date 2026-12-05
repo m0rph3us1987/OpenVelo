@@ -4,7 +4,7 @@ import fs from 'fs';
 import path from 'path';
 import Database from 'better-sqlite3';
 import { resetTestDb, getProjectModels } from '@/lib/db';
-import { serveRegistry } from '@/lib/opencode-serve-registry';
+import { serveRegistry } from '@/lib/agent2-session-registry';
 
 function createTables(db: Database.Database): void {
   db.exec(`

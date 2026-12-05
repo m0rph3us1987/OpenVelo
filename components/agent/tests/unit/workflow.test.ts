@@ -1,9 +1,13 @@
 import { describe, it, before, after, beforeEach } from 'node:test';
+import childProcess from 'node:child_process';
+import { syncBuiltinESMExports } from 'node:module';
+import { EventEmitter } from 'node:events';
 import assert from 'node:assert';
-import * as fs from 'fs';
+import fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
 import { WorkflowEngine } from '../../src/workflow.js';
+import { CONFIG } from '../../src/config.js';
 
 describe('WorkflowEngine.readSetupVerdict', () => {
     let tmpDir: string;
@@ -48,7 +52,19 @@ describe('WorkflowEngine.readSetupVerdict', () => {
         assert.strictEqual(WorkflowEngine.readSetupVerdict(verdictPath), 'SETUP_OK');
     });
 
-    it('returns UNKNOWN for content that is not one of the four valid verdicts', () => {
+    it('accepts IN_SCOPE_FAILURE with surrounding whitespace', () => {
+        fs.writeFileSync(verdictPath, '  IN_SCOPE_FAILURE\n', 'utf-8');
+        assert.strictEqual(WorkflowEngine.readSetupVerdict(verdictPath), 'IN_SCOPE_FAILURE');
+    });
+
+    it('rejects explanations or multiple verdicts for IN_SCOPE_FAILURE', () => {
+        for (const content of ['IN_SCOPE_FAILURE because the job fixes tests', 'IN_SCOPE_FAILURE\nSETUP_OK']) {
+            fs.writeFileSync(verdictPath, content, 'utf-8');
+            assert.strictEqual(WorkflowEngine.readSetupVerdict(verdictPath), 'UNKNOWN');
+        }
+    });
+
+    it('returns UNKNOWN for content that is not one of the five valid verdicts', () => {
         fs.writeFileSync(verdictPath, 'I think the build is fine', 'utf-8');
         assert.strictEqual(WorkflowEngine.readSetupVerdict(verdictPath), 'UNKNOWN');
     });
@@ -61,6 +77,89 @@ describe('WorkflowEngine.readSetupVerdict', () => {
     it('returns UNKNOWN for verdict with extra text on the same line', () => {
         fs.writeFileSync(verdictPath, 'SETUP_OK because everything passes', 'utf-8');
         assert.strictEqual(WorkflowEngine.readSetupVerdict(verdictPath), 'UNKNOWN');
+    });
+});
+
+describe('setup in-scope failure handling', () => {
+    for (const verdict of ['IN_SCOPE_FAILURE', 'BUILD_ERROR', 'UNKNOWN', null]) {
+        it(`handles ${verdict} without bypassing later test failures`, async (t) => {
+            const repoDir = fs.mkdtempSync(path.join(os.tmpdir(), 'setup-scope-test-'));
+            const originalConfig = { ...CONFIG };
+            fs.writeFileSync(path.join(repoDir, 'project.txt'), 'existing project');
+            Object.assign(CONFIG, {
+                REPO_PATH: repoDir,
+                BUILD_CMD: 'build-project',
+                TEST_CMD: 'test-project',
+                MAX_RETRIES: 1,
+                JOB_TITLE: 'Fix failing tests',
+                STORY_CONTENT: 'Update obsolete setup-script assertions.',
+            });
+            const commands: string[] = [];
+            const failureOutput = 'test progress '.repeat(320) + '\nFAIL: obsolete setup-script assertion';
+            let testsFail = true;
+            t.mock.method(childProcess, 'spawn', (command: string) => {
+                commands.push(command);
+                const child = Object.assign(new EventEmitter(), {
+                    stdout: new EventEmitter(),
+                    stderr: new EventEmitter(),
+                });
+                queueMicrotask(() => {
+                    const failed = testsFail && command.includes('test-project');
+                    if (failed) child.stdout.emit('data', failureOutput);
+                    child.emit('close', failed ? 1 : 0);
+                });
+                return child;
+            });
+            // Avoid touching the real shared /tmp/VERDICT file.
+            const existsSync = fs.existsSync;
+            t.mock.method(fs, 'existsSync', (file: fs.PathLike) => file === '/tmp/VERDICT' ? false : existsSync(file));
+            syncBuiltinESMExports();
+            const engine = Object.create(WorkflowEngine.prototype) as any;
+            engine.testReportPath = path.join(repoDir, 'test-report.json');
+            engine.client = { createSession: async () => ({ sendMessage: async () => {} }) };
+            engine.readSetupVerdict = () => verdict;
+            let setupContext: Record<string, string> = {};
+            engine.renderPromptTemplate = (template: string, context: Record<string, string>) => {
+                if (template === 'setup.txt') setupContext = context;
+                return template;
+            };
+
+            try {
+                if (verdict === 'IN_SCOPE_FAILURE') {
+                    await engine.runSetup();
+                    assert.strictEqual(commands.filter(command => command.includes('test-project')).length, 1);
+                    const result = await engine.runBuildAndTest();
+                    assert.strictEqual(result.success, false);
+                    assert.match(result.errorLog, /FAIL: obsolete setup-script assertion/);
+                    testsFail = false;
+                    assert.strictEqual((await engine.runBuildAndTest()).success, true);
+                } else {
+                    await assert.rejects(engine.runSetup(), verdict === 'BUILD_ERROR'
+                        ? /Setup blocked:.*outside the job repair scope/
+                        : /did not write a valid verdict/);
+                }
+                assert.strictEqual(setupContext.STORY_TITLE, CONFIG.JOB_TITLE);
+                assert.strictEqual(setupContext.STORY_CONTENT, CONFIG.STORY_CONTENT);
+                assert.ok(setupContext.TEST_OUTPUT.endsWith('FAIL: obsolete setup-script assertion'));
+                assert.strictEqual(setupContext.TEST_OUTPUT.length, 4000);
+            } finally {
+                t.mock.restoreAll();
+                syncBuiltinESMExports();
+                Object.assign(CONFIG, originalConfig);
+                fs.rmSync(repoDir, { recursive: true, force: true });
+            }
+        });
+    }
+
+    it('requires job-scope evidence and keeps unrelated failures blocking in the prompt', () => {
+        const prompt = fs.readFileSync(path.join(
+            path.dirname(new URL(import.meta.url).pathname), '..', '..', 'prompts', 'setup.txt',
+        ), 'utf-8');
+        assert.match(prompt, /Compare the observed failures with the Story Title and Story Content/);
+        assert.match(prompt, /all observed failures are clearly within the job's requested repair scope/);
+        assert.match(prompt, /Unrelated failures, mixed in-scope and unrelated failures.*require `BUILD_ERROR`/);
+        assert.match(prompt, /Resolve missing tools\/dependencies first/);
+        assert.match(prompt, /normal post-implementation build and test checks must still pass/);
     });
 });
 
@@ -274,6 +373,25 @@ describe('runImplement switches model to BACKEND_MODEL after setMode', () => {
             'runImplement must pass PLAN_PATH so the template can point at the plan file',
         );
     });
+});
+
+describe('setup script scope across agent prompts', () => {
+    for (const template of ['setup.txt', 'planner.txt', 'implementer.txt']) {
+        it(`${template} requires finite builds/tests and guards against blocking servers`, () => {
+            const prompt = fs.readFileSync(path.join(
+                path.dirname(new URL(import.meta.url).pathname),
+                '..', '..', 'prompts', template,
+            ), 'utf-8');
+
+            assert.match(prompt, /build the application, and run available automated tests, then exit/);
+            assert.match(prompt, /one-shot build\/test commands, not watch mode/);
+            assert.match(prompt, /Finite runtime checks .* are allowed\./);
+            assert.match(prompt, /Do NOT start the application in a blocking way/);
+            assert.match(prompt, /background children that retain setup's stdout\/stderr/);
+            assert.match(prompt, /Temporary services used by tests must be stopped .* including on failure/);
+            assert.doesNotMatch(prompt, /must only install|dependency-installation-only|must finish after dependency installation/);
+        });
+    }
 });
 
 // ---------------------------------------------------------------------------

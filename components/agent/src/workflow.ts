@@ -378,7 +378,7 @@ export class WorkflowEngine {
     /**
      * Run the setup stage in a fresh code-mode session. The session is
      * allowed to run shell, edit files, etc. — the verdict is read from
-     * the assistant's final text.
+     * the verdict file written by the assistant.
      */
     private async runSetup(): Promise<void> {
         if (!this.client) throw new Error('ACPClient not initialized');
@@ -395,7 +395,7 @@ export class WorkflowEngine {
         while (buildRetries < CONFIG.MAX_RETRIES && !buildSuccess) {
             if (fs.existsSync(setupShPath)) {
                 console.log(`Running setup script: ${setupShPath}`);
-                await runCommand('bash', [setupShPath], CONFIG.REPO_PATH);
+                await runCommand('bash', [setupShPath], CONFIG.REPO_PATH, TEST_CMD_TIMEOUT_MS);
             } else {
                 // No openVeloDir creation needed anymore
             }
@@ -404,7 +404,7 @@ export class WorkflowEngine {
             let buildCode = 0;
             if (CONFIG.BUILD_CMD) {
                 console.log(`Running build command: ${CONFIG.BUILD_CMD}`);
-                const res = await runCommand('bash', ['-c', CONFIG.BUILD_CMD], CONFIG.REPO_PATH);
+                const res = await runCommand('bash', ['-c', CONFIG.BUILD_CMD], CONFIG.REPO_PATH, TEST_CMD_TIMEOUT_MS);
                 buildCode = res.code ?? 1;
                 buildOutput = res.output;
             }
@@ -425,9 +425,9 @@ export class WorkflowEngine {
                 const setupPrompt = this.renderPromptTemplate('setup.txt', {
                     REPO_IS_EMPTY: isEmpty ? 'true' : 'false',
                     BUILD_CMD: CONFIG.BUILD_CMD || '(none)',
-                    BUILD_OUTPUT: buildOutput.substring(0, 4000),
+                    BUILD_OUTPUT: buildOutput.slice(-4000),
                     TEST_CMD: CONFIG.TEST_CMD || '(none)',
-                    TEST_OUTPUT: testOutput.substring(0, 4000),
+                    TEST_OUTPUT: testOutput.slice(-4000),
                     SETUP_SH_PATH: toAgentPath(setupShPath),
                     VERDICT_PATH: toAgentPath('/tmp/VERDICT'),
                     STORY_TITLE: CONFIG.JOB_TITLE || '(none)',
@@ -448,9 +448,9 @@ export class WorkflowEngine {
                 this.currentSession = null;
 
                 // The setup prompt instructs the LLM to write the file
-                // /tmp/VERDICT containing one of four single-line
+                // /tmp/VERDICT containing one of five single-line
                 // strings: SETUP_OK, SETUP_ADJUSTED, BUILD_ERROR,
-                // EMPTY_PROJECT. We don't parse the LLM's response text
+                // EMPTY_PROJECT, IN_SCOPE_FAILURE. We don't parse the LLM's response text
                 // — reasoning models put their final answer in
                 // agent_thought_chunk, which is invisible to us. The
                 // file is the only signal.
@@ -458,6 +458,9 @@ export class WorkflowEngine {
                 console.log(`[setup] verdict file: ${verdict ?? '(missing)'}`);
 
                 if (verdict === 'SETUP_OK') {
+                    buildSuccess = true;
+                } else if (verdict === 'IN_SCOPE_FAILURE') {
+                    console.log('[setup] Baseline build/test failures are within the job scope. Proceeding to implementation; post-implementation checks must still pass.');
                     buildSuccess = true;
                 } else if (verdict === 'EMPTY_PROJECT') {
                     isEmptyProject = true;
@@ -468,11 +471,11 @@ export class WorkflowEngine {
                     await runCommand('git', ['commit', '-m', 'chore: adjust setup.sh for missing dependencies/tools'], CONFIG.REPO_PATH);
                     buildRetries++;
                 } else if (verdict === 'BUILD_ERROR') {
-                    throw new Error('Max retries reached: Actual build or test logic error detected by LLM.');
+                    throw new Error('Setup blocked: Build or test failure is outside the job repair scope or could not be confidently matched to it.');
                 } else {
                     throw new Error(
                         `Setup LLM did not write a valid verdict to ${verdictPath}.\n` +
-                        `Expected one of: SETUP_OK, SETUP_ADJUSTED, BUILD_ERROR, EMPTY_PROJECT.\n` +
+                        `Expected one of: SETUP_OK, SETUP_ADJUSTED, IN_SCOPE_FAILURE, BUILD_ERROR, EMPTY_PROJECT.\n` +
                         `Got: ${verdict === null ? '(file missing)' : JSON.stringify(verdict)}`,
                     );
                 }
@@ -1103,7 +1106,7 @@ export class WorkflowEngine {
     /**
      * Read the verdict the LLM wrote to /tmp/VERDICT. The setup prompt
      * instructs the LLM to use its file-writing tool to create this
-     * file with one of four strings on a single line. We don't parse
+     * file with one of five strings on a single line. We don't parse
      * the LLM's response text — reasoning models put their final
      * answer in agent_thought_chunk, which is invisible to us. The
      * file is the only signal the workflow reads.
@@ -1112,11 +1115,11 @@ export class WorkflowEngine {
      * WorkflowEngine (which would spawn a real `kilo acp` subprocess).
      *
      * Returns:
-     *   - one of 'SETUP_OK' | 'SETUP_ADJUSTED' | 'BUILD_ERROR' | 'EMPTY_PROJECT'
+     *   - one of 'SETUP_OK' | 'SETUP_ADJUSTED' | 'IN_SCOPE_FAILURE' | 'BUILD_ERROR' | 'EMPTY_PROJECT'
      *   - 'UNKNOWN' if the file exists but contains something else
      *   - null if the file does not exist
      */
-    public static readSetupVerdict(verdictPath: string = '/tmp/VERDICT'): 'SETUP_OK' | 'SETUP_ADJUSTED' | 'BUILD_ERROR' | 'EMPTY_PROJECT' | 'UNKNOWN' | null {
+    public static readSetupVerdict(verdictPath: string = '/tmp/VERDICT'): 'SETUP_OK' | 'SETUP_ADJUSTED' | 'IN_SCOPE_FAILURE' | 'BUILD_ERROR' | 'EMPTY_PROJECT' | 'UNKNOWN' | null {
         if (!fs.existsSync(verdictPath)) {
             return null;
         }
@@ -1124,6 +1127,7 @@ export class WorkflowEngine {
         switch (content) {
             case 'SETUP_OK':
             case 'SETUP_ADJUSTED':
+            case 'IN_SCOPE_FAILURE':
             case 'BUILD_ERROR':
             case 'EMPTY_PROJECT':
                 return content;
@@ -1132,7 +1136,7 @@ export class WorkflowEngine {
         }
     }
 
-    private readSetupVerdict(): 'SETUP_OK' | 'SETUP_ADJUSTED' | 'BUILD_ERROR' | 'EMPTY_PROJECT' | 'UNKNOWN' | null {
+    private readSetupVerdict(): 'SETUP_OK' | 'SETUP_ADJUSTED' | 'IN_SCOPE_FAILURE' | 'BUILD_ERROR' | 'EMPTY_PROJECT' | 'UNKNOWN' | null {
         return WorkflowEngine.readSetupVerdict();
     }
 

@@ -25,9 +25,11 @@ import { useToast } from '@/context/ToastContext';
 import { ModelsTab } from '@/components/models/ModelsTab';
 import { UsersTab } from '@/components/settings/UsersTab';
 import { GroupsTab } from '@/components/settings/GroupsTab';
+import { LlmEndpointsTab } from '@/components/settings/LlmEndpointsTab';
 
 const BASE_TABS = ['general', 'models'] as const;
-const ADMIN_TABS = ['general', 'users', 'groups', 'models'] as const;
+const ADMIN_TABS = ['general', 'users', 'groups', 'llm-endpoints', 'models'] as const;
+const TAB_LABELS: Record<string, string> = { 'llm-endpoints': 'LLM Endpoints' };
 
 const THEME_LABELS: Record<string, string> = {
   dark: 'Dark',
@@ -121,7 +123,7 @@ export function SettingsModal() {
           <Settings className="h-5 w-5" />
         </button>
       </DialogTrigger>
-      <DialogContent className="min-w-[800px] max-w-[800px] h-[85vh] flex flex-col" onInteractOutside={(e) => e.preventDefault()}>
+      <DialogContent className="min-w-[1000px] max-w-[1000px] h-[85vh] flex flex-col" onInteractOutside={(e) => e.preventDefault()}>
         <DialogHeader>
           <DialogTitle>Settings</DialogTitle>
         </DialogHeader>
@@ -131,7 +133,7 @@ export function SettingsModal() {
               <TabsList className="flex flex-col h-auto bg-transparent p-0 gap-1">
                 {TABS.map((tab) => (
                   <TabsTrigger key={tab} value={tab} className="flex items-center justify-start px-4 py-2 text-sm font-medium transition-colors hover:bg-muted/50 data-[state=active]:bg-muted data-[state=active]:text-foreground rounded-md w-full text-left capitalize">
-                    {tab}
+                    {TAB_LABELS[tab] ?? tab}
                   </TabsTrigger>
                 ))}
               </TabsList>
@@ -239,6 +241,9 @@ export function SettingsModal() {
                   </TabsContent>
                   <TabsContent value="groups" className="mt-0 h-full">
                     <GroupsTab />
+                  </TabsContent>
+                  <TabsContent value="llm-endpoints" className="mt-0 h-full">
+                    <LlmEndpointsTab />
                   </TabsContent>
                   <TabsContent value="models" className="mt-0 h-full">
                     <ModelsTab />

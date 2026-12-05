@@ -54,6 +54,7 @@ export async function runCommand(
         const child = spawn(fullCommand, [], { 
             cwd, 
             shell: IS_WINDOWS ? 'cmd.exe' : '/bin/bash', 
+            detached: !IS_WINDOWS,
             stdio: ['ignore', 'pipe', 'pipe'],
             env: { 
                 ...process.env, 
@@ -70,8 +71,16 @@ export async function runCommand(
         if (timeoutMs !== undefined) {
             timer = setTimeout(() => {
                 timedOut = true;
-                console.warn(`Command timed out after ${timeoutMs}ms. Killing process...`);
-                child.kill('SIGKILL');
+                console.warn(`Command timed out after ${timeoutMs}ms. Killing process group...`);
+                if (!IS_WINDOWS && child.pid) {
+                    try {
+                        process.kill(-child.pid, 'SIGKILL');
+                    } catch (e) {
+                        child.kill('SIGKILL');
+                    }
+                } else {
+                    child.kill('SIGKILL');
+                }
             }, timeoutMs);
         }
 

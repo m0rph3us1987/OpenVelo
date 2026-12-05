@@ -14,12 +14,12 @@ All env vars read by the source code, grouped by component.
 | `OPENVELO_TEMP_DATA_HOST_PATH` | (none) | Host-side path of the temp_data volume (required for DooD). |
 | `OPENVELO_SKILLS_HOST_PATH` | (none) | Host-side path to the `SKILLS/` directory. |
 | `OPENVELO_CONTAINER_MODE` | `false` | When `'true'`, `POST /api/projects/:id/start` spawns the orchestrator as a sibling Docker container. |
-| `OPENVELO_HOST_HOME` | (none) | Host home dir for kilo auth/config bind mounts. Falls back to `HOME` / `USERPROFILE`. |
+| `OPENVELO_HOST_HOME` | (none) | Host home dir forwarded to the orchestrator (legacy agent bind mounts). Falls back to `HOME` / `USERPROFILE`. |
+| `AGENT2_BIN` | (none) | Path of the `agent2` binary used for the planning chat (`agent2 -session-server`). Default: `components/agent2/bin/agent2` (dev, `npm run build:agent2`), else `agent2` on PATH (`/usr/local/bin/agent2` in the web-ui image). |
 | `PORT` | `3000` | Web-UI HTTP port. |
 | `NODE_ENV` | (none) | When `'production'`, serves the Vite build output + SPA fallback. |
 | `WEB_UI_URL` | `ws://localhost:3000` | Connection target passed to orchestrator. |
 | `DOCKER_HOST` | (none) | Standard `docker`-style daemon address (`tcp://`/`unix://`/`npipe://`). |
-| (project field) `docker_image_tester` | `openvelo-tester:linux` | Stored in `projects.docker_image_tester`; validated by `POST /api/projects/validate?step=docker_tester`; used by the orchestrator when `jobs.type = 'test'` (passed via `applyProjectConfig()` → `cfg.DockerImageTester`). |
 | `HOSTNAME` | (none) | Self-container hostname (used to resolve the orchestrator's Docker network). |
 | `COMPUTERNAME` | (none) | Windows hostname fallback. |
 | `USERPROFILE` | (none) | Windows home dir. |
@@ -45,8 +45,7 @@ All read at startup into the static `CONFIG` object, then **overridden** by `app
 | `BACKEND_BLUEPRINT_MODEL` | (empty) | Agent blueprint-phase model (overridden by `applyProjectConfig()` from `projects.blueprint_model`). |
 | `BACKEND_REVIEW_MODEL` | (empty) | Agent review-phase model (overridden by `applyProjectConfig()` from `projects.review_model`). |
 | `BACKEND_DOCUMENTATION_MODEL` | (empty) | Agent documentation-phase model (overridden by `applyProjectConfig()` from `projects.documentation_model`). |
-| `DOCKER_IMAGE` | `openvelo-agent:linux` | Agent image to spawn. |
-| `DOCKER_IMAGE_TESTER` | `openvelo-tester:linux` | Tester image to spawn when `jobs.type === 'test'`. Overridden on a per-project basis by `projects.docker_image_tester` (kept in `applyProjectConfig()` if the field is added). |
+| `DOCKER_IMAGE` | `openvelo-agent2:linux` | agent2 image spawned for every job (coder and tester workflows). Overridden by the project `docker_image` and per-job `docker_image`. |
 | `AGENT_MAX_TIMEOUT` | `1800000` (30 min) | Inactivity watchdog window. |
 | `MAX_PARALLEL_JOBS` | `1` | Concurrency cap. |
 | `MAX_RETRIES` | `3` | Container-level retries. |

@@ -49,7 +49,6 @@ export function ProjectPage() {
         projectId={projectId}
         maxRetries={project.max_retries ?? 3}
         dockerImage={project.docker_image}
-        dockerImageTester={project.docker_image_tester}
         liveStatus={currentStatus ?? 'stopped'}
         maxParallelJobs={maxParallel}
         hasRunningJobs={jobs.some((j) => j.status === 'RUNNING')}

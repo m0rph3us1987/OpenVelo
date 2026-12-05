@@ -1,7 +1,9 @@
 package wsclient
 
 import (
+	"encoding/json"
 	"fmt"
+	"math"
 	"strconv"
 	"strings"
 
@@ -17,6 +19,12 @@ type JobPayload struct {
 	Type               *string `json:"type,omitempty"`
 	DockerImage        *string `json:"docker_image,omitempty"`
 	PassedTests        *string `json:"passed_tests,omitempty"`
+	// Workflow selection resolved by the web-ui for this job: the
+	// workflow's name, its kind ("coder" | "tester") and the full YAML
+	// definition forwarded verbatim to agent2 in the handshake.
+	WorkflowName string `json:"workflow_name,omitempty"`
+	WorkflowKind string `json:"workflow_kind,omitempty"`
+	WorkflowYAML string `json:"workflow_yaml,omitempty"`
 }
 
 type GenericIncomingMessage struct {
@@ -136,7 +144,6 @@ func ParseProjectConfigFromMap(m map[string]interface{}) config.ProjectConfig {
 		cfg.RepoPAT = AsStringPtr(m["repo_pat"])
 	}
 	cfg.DockerImage = AsString(m["docker_image"])
-	cfg.DockerImageTester = AsString(m["docker_image_tester"])
 	cfg.Backend = AsString(m["backend"])
 	if m["execution_model"] != nil {
 		cfg.ExecutionModel = AsStringPtr(m["execution_model"])
@@ -162,6 +169,7 @@ func ParseProjectConfigFromMap(m map[string]interface{}) config.ProjectConfig {
 	cfg.StagingBranch = AsString(m["staging_branch"])
 	cfg.PollInterval = AsInt(m["poll_interval"])
 	cfg.AgentMaxTimeout = AsInt(m["agent_max_timeout"])
+	cfg.AgentCmdTimeout = AsInt(m["agent_cmd_timeout"])
 	cfg.MaxParallelJobs = AsInt(m["max_parallel_jobs"])
 	if m["max_retries"] != nil {
 		cfg.MaxRetries = AsIntPtr(m["max_retries"])
@@ -172,7 +180,77 @@ func ParseProjectConfigFromMap(m map[string]interface{}) config.ProjectConfig {
 	if m["remove_deleted_containers"] != nil {
 		cfg.RemoveDeletedContainers = AsBoolPtr(m["remove_deleted_containers"])
 	}
+	if m["allow_docker"] != nil {
+		cfg.AllowDocker = AsBoolPtr(m["allow_docker"])
+	}
+	cfg.LLMPhases = ParseLLMPhasesFromMap(m["llm_phases"])
 	return cfg
+}
+
+// ParseLLMPhasesFromMap parses configure.config.llm_phases into a map
+// keyed by phase name. Unknown phases and null/non-object entries are
+// skipped; returns nil when no phase is configured.
+func ParseLLMPhasesFromMap(v interface{}) map[string]config.LLMEndpoint {
+	raw, ok := v.(map[string]interface{})
+	if !ok {
+		return nil
+	}
+	var out map[string]config.LLMEndpoint
+	for _, phase := range config.LLMPhaseNames {
+		pm, ok := raw[phase].(map[string]interface{})
+		if !ok {
+			continue
+		}
+		if out == nil {
+			out = make(map[string]config.LLMEndpoint)
+		}
+		out[phase] = config.LLMEndpoint{
+			Provider:          AsString(pm["provider"]),
+			Model:             AsString(pm["model"]),
+			Kind:              AsString(pm["kind"]),
+			Dialect:           AsString(pm["dialect"]),
+			BaseURL:           AsString(pm["base_url"]),
+			APIVersion:        AsString(pm["api_version"]),
+			Auth:              AsString(pm["auth"]),
+			APIKey:            AsString(pm["api_key"]),
+			APIKeyName:        AsString(pm["api_key_name"]),
+			EntraTenantID:     AsString(pm["entra_tenant_id"]),
+			EntraClientID:     AsString(pm["entra_client_id"]),
+			EntraClientSecret: AsString(pm["entra_client_secret"]),
+			EntraScope:        AsString(pm["entra_scope"]),
+			ContextTokens:     asPositiveTokenCount(pm["context_tokens"]),
+			MaxOutputTokens:   asPositiveTokenCount(pm["max_output_tokens"]),
+			ReasoningEffort:   AsString(pm["reasoning_effort"]),
+		}
+	}
+	return out
+}
+
+// asPositiveTokenCount converts a JSON number (float64 from
+// encoding/json, int/int64, or json.Number) to a token count. null,
+// non-numeric, non-finite and <= 0 values all yield 0 ("unknown").
+func asPositiveTokenCount(v interface{}) int {
+	var f float64
+	switch val := v.(type) {
+	case float64:
+		f = val
+	case int:
+		f = float64(val)
+	case int64:
+		f = float64(val)
+	case json.Number:
+		parsed, err := val.Float64()
+		if err != nil {
+			return 0
+		}
+		f = parsed
+	default:
+		return 0
+	}
+	if math.IsNaN(f) || f < 1 || f > math.MaxInt32 {
+		return 0
+	}
+	return int(f)
 }
 
 func ParseJobPayloadFromMap(m map[string]interface{}) JobPayload {
@@ -199,5 +277,8 @@ func ParseJobPayloadFromMap(m map[string]interface{}) JobPayload {
 	if m["passed_tests"] != nil {
 		job.PassedTests = AsStringPtr(m["passed_tests"])
 	}
+	job.WorkflowName = AsString(m["workflow_name"])
+	job.WorkflowKind = AsString(m["workflow_kind"])
+	job.WorkflowYAML = AsString(m["workflow_yaml"])
 	return job
 }

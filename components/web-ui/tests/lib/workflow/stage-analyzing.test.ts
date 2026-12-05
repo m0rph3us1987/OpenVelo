@@ -5,8 +5,8 @@ import os from 'os';
 import path from 'path';
 import Database from 'better-sqlite3';
 import { resetTestDb } from '@/lib/db';
-import { serveRegistry } from '@/lib/opencode-serve-registry';
-import type { OpenCodeServeClient } from '@/lib/opencode-serve-client';
+import { serveRegistry } from '@/lib/agent2-session-registry';
+import type { Agent2SessionClient } from '@/lib/agent2-session-client';
 import { handleAnalyzing } from '@/lib/workflow/stage-analyzing';
 
 function createTables(db: Database.Database): void {
@@ -66,14 +66,14 @@ function createTables(db: Database.Database): void {
   `);
 }
 
-function makeMockClient(): OpenCodeServeClient {
+function makeMockClient(): Agent2SessionClient {
   return {
     ensureStarted: async () => undefined,
     createSession: async () => 'session-1',
-    sendMessage: async () => ({ ok: true, data: {} }) as unknown as Awaited<ReturnType<OpenCodeServeClient['sendMessage']>>,
+    sendMessage: async () => ({ ok: true, data: {} }) as unknown as Awaited<ReturnType<Agent2SessionClient['sendMessage']>>,
     setSession: () => undefined,
     shutdown: () => undefined,
-  } as unknown as OpenCodeServeClient;
+  } as unknown as Agent2SessionClient;
 }
 
 describe('stage-analyzing mode branch', () => {

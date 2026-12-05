@@ -19,6 +19,8 @@ type AgentHandshakeConfig struct {
 	JobTitle           string `json:"job_title"`
 	Story              string `json:"story,omitempty"`
 	AgentMaxTimeout    int    `json:"agent_max_timeout"`
+	// Workflow is the full YAML workflow definition agent2 executes.
+	Workflow string `json:"workflow,omitempty"`
 }
 
 type AgentHandshakeMessage struct {
@@ -44,14 +46,14 @@ type AgentIncomingMessage struct {
 	MaxRetriesReached *bool                 `json:"maxRetriesReached,omitempty"`
 	// Tester verdict fields (present on the terminal `finish` frame of a
 	// tester run): the overall pass/fail outcome and its human summary.
-	Verdict     string                `json:"verdict,omitempty"`
-	Summary     string                `json:"summary,omitempty"`
-	PassedTests string                `json:"passed_tests,omitempty"`
+	Verdict     string `json:"verdict,omitempty"`
+	Summary     string `json:"summary,omitempty"`
+	PassedTests string `json:"passed_tests,omitempty"`
 }
 
-// TesterHandshakeConfig mirrors the tester's HandshakeConfig (snake_case
-// JSON, wire-identical to the agent's HandshakeConfig but with two
-// tester-only fields: repo_branch and test_plan).
+// TesterHandshakeConfig is the handshake sent to agent2 for tester
+// workflows (snake_case JSON, like AgentHandshakeConfig but with the
+// tester-only fields repo_branch, test_plan and passed_tests).
 type TesterHandshakeConfig struct {
 	RepoURL         string `json:"repo_url"`
 	RepoHost        string `json:"repo_host"`
@@ -66,6 +68,8 @@ type TesterHandshakeConfig struct {
 	Story           string `json:"story,omitempty"`
 	AgentMaxTimeout int    `json:"agent_max_timeout"`
 	PassedTests     string `json:"passed_tests,omitempty"`
+	// Workflow is the full YAML workflow definition agent2 executes.
+	Workflow string `json:"workflow,omitempty"`
 }
 
 type TesterHandshakeMessage struct {

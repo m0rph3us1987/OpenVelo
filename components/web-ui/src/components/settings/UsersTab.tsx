@@ -43,11 +43,12 @@ interface EditUserForm {
 
 const PASSWORD_POLICY_HINT = 'Password must be at least 8 characters, include an uppercase letter, lowercase letter, digit, and special character (!@#$%^&*).';
 
-function PasswordInput({ value, onChange, placeholder }: { value: string; onChange: (v: string) => void; placeholder?: string }) {
+export function PasswordInput({ id, value, onChange, placeholder }: { id?: string; value: string; onChange: (v: string) => void; placeholder?: string }) {
   const [visible, setVisible] = React.useState(false);
   return (
     <div className="relative">
       <Input
+        id={id}
         type={visible ? 'text' : 'password'}
         value={value}
         onChange={(e) => onChange(e.target.value)}

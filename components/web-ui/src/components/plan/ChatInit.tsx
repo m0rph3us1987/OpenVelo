@@ -15,7 +15,7 @@ export function ChatInit({ chat, onHeaderInfo }: ChatInitProps) {
     const titleMap: Record<string, string> = {
       'init': 'Initializing',
       'cloning': 'Cloning repository',
-      'starting': 'Starting OpenCode server',
+      'starting': 'Starting agent',
     };
     const subtitle = titleMap[subStage] ?? 'Initializing';
 

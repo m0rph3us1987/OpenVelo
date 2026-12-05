@@ -285,6 +285,7 @@ function PlanView({ chat, viewOnly }: { chat: ChatSession; viewOnly?: boolean })
   const [expandedJobs, setExpandedJobs] = React.useState<Set<number>>(new Set());
   const [creatingJobs, setCreatingJobs] = React.useState(false);
   const [showRegenConfirm, setShowRegenConfirm] = React.useState(false);
+  const [createJobsError, setCreateJobsError] = React.useState<string | null>(null);
 
   interface JobDraft {
     title: string;
@@ -417,6 +418,7 @@ function PlanView({ chat, viewOnly }: { chat: ChatSession; viewOnly?: boolean })
 
   const handleCreateJobs = async () => {
     setCreatingJobs(true);
+    setCreateJobsError(null);
     try {
       const res = await fetch(`/api/projects/${chat.project_id}/create-jobs-from-stories`, {
         method: 'POST',
@@ -425,9 +427,13 @@ function PlanView({ chat, viewOnly }: { chat: ChatSession; viewOnly?: boolean })
       });
       if (res.ok) {
         window.location.href = `/projects/${chat.project_id}`;
+      } else {
+        const errData = await res.json().catch(() => ({}));
+        setCreateJobsError(errData.error || 'Failed to create jobs. Please try again.');
       }
     } catch (err) {
       console.error('Failed to create execution jobs:', err);
+      setCreateJobsError('A network error occurred while creating jobs.');
     } finally {
       setCreatingJobs(false);
     }
@@ -787,6 +793,25 @@ function PlanView({ chat, viewOnly }: { chat: ChatSession; viewOnly?: boolean })
           </DialogContent>
         </Dialog>
       )}
+
+      <Dialog open={!!createJobsError} onOpenChange={(open) => { if (!open) setCreateJobsError(null); }}>
+        <DialogContent className="border border-border bg-card">
+          <DialogHeader>
+            <DialogTitle className="flex items-center gap-2">
+              <AlertCircle className="h-5 w-5 text-destructive" aria-hidden="true" />
+              Error Creating Jobs
+            </DialogTitle>
+            <DialogDescription className="text-foreground mt-2">
+              {createJobsError}
+            </DialogDescription>
+          </DialogHeader>
+          <DialogFooter>
+            <Button variant="default" onClick={() => setCreateJobsError(null)}>
+              Dismiss
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
 
       {deleteTargetJob && (
         isMobile ? (

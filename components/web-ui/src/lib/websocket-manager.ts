@@ -1,3 +1,5 @@
+import { redactDiagnostic, redactDiagnostics } from './diagnostic-redaction';
+
 type WsLike = {
     on?(event: string, handler: (...args: unknown[]) => void): void;
     send(payload: string): void;
@@ -34,7 +36,7 @@ class WebSocketManager {
         });
 
         ws.on?.('error', (err: unknown) => {
-            console.error(`[WS] Error for key=${key}:`, (err as Error)?.message);
+            console.error(`[WS] Error for key=${key}:`, redactDiagnostic(String(err)));
             this.unregister(ws);
         });
     }
@@ -56,13 +58,13 @@ class WebSocketManager {
     broadcast(key: ClientKey, message: Record<string, unknown>): void {
         const set = this.clients.get(key);
         if (!set || set.size === 0) return;
-        const payload = JSON.stringify(message);
+        const payload = JSON.stringify(redactDiagnostics(message));
         for (const ws of set) {
             if (ws.readyState === 1) {
                 try {
                     ws.send(payload);
                 } catch (err) {
-                    console.error(`[WS] send() failed for key=${key}:`, (err as Error)?.message);
+                    console.error(`[WS] send() failed for key=${key}:`, redactDiagnostic(String(err)));
                     this.unregister(ws);
                 }
             }
@@ -75,7 +77,7 @@ class WebSocketManager {
 
     broadcastToProject(projectId: string | number, event: Record<string, unknown>): void {
         const key = WebSocketManager.projectKey(projectId);
-        console.log(`[WS] broadcasting to project ${projectId}:`, JSON.stringify(event));
+        console.log(`[WS] broadcasting to project ${projectId}:`, JSON.stringify(redactDiagnostics(event)));
         this.broadcast(key, event);
     }
 }

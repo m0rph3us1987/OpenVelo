@@ -124,9 +124,11 @@ export function MobileProjectCard({ project, onRefresh, liveStatus }: MobileProj
           </div>
         </div>
         <div className="flex gap-2 flex-wrap">
-          <Badge variant="secondary" className="px-2.5 py-1 text-mobile-caption font-medium bg-secondary text-secondary-foreground rounded-md">
-            Backend: {project.backend}
-          </Badge>
+          {project.default_model && (
+            <Badge variant="secondary" className="px-2.5 py-1 text-mobile-caption font-medium bg-secondary text-secondary-foreground rounded-md">
+              Model: {project.default_model}
+            </Badge>
+          )}
           <Badge variant="outline" className="px-2.5 py-1 text-mobile-caption font-medium rounded-md border-border text-foreground">
             Port: {project.port}
           </Badge>

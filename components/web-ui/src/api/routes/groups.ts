@@ -14,14 +14,22 @@ import {
   getDb,
 } from '@/lib/db';
 import { requireAdmin } from '@/api/middleware/auth';
+import { sanitizeProject, sanitizeUser } from '@/lib/public-responses';
+import { redactDiagnostics } from '@/lib/diagnostic-redaction';
 
 export const groupsRouter = Router();
+
+groupsRouter.use((_req, res, next) => {
+  const json = res.json.bind(res);
+  res.json = (body) => json(redactDiagnostics(body));
+  next();
+});
 
 function buildGroupResponse(group: { id: number; name: string; description: string | null; created_at: string; updated_at: string }) {
   return {
     ...group,
-    members: getGroupMembers(group.id),
-    projects: getGroupProjects(group.id),
+    members: getGroupMembers(group.id).map(sanitizeUser),
+    projects: getGroupProjects(group.id).map(sanitizeProject),
   };
 }
 

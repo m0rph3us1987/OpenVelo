@@ -6,9 +6,9 @@ import fs from 'fs';
 import path from 'path';
 import Database from 'better-sqlite3';
 import { resetTestDb, closeDb } from '@/lib/db';
-import { serveRegistry } from '@/lib/opencode-serve-registry';
+import { serveRegistry } from '@/lib/agent2-session-registry';
 import type { User } from '@/lib/types';
-import type { OpenCodeServeClient } from '@/lib/opencode-serve-client';
+import type { Agent2SessionClient } from '@/lib/agent2-session-client';
 import { chatsRouter } from '@/api/routes/chats';
 
 function createTables(db: Database.Database): void {
@@ -232,7 +232,7 @@ describe('POST /api/chats/:chatId/verify/retry', () => {
           return sessionId;
         },
         sendMessage: async () => ({ parts: [{ type: 'text', text: '{ "satisfied": true }' }] })
-      } as unknown as OpenCodeServeClient;
+      } as unknown as Agent2SessionClient;
     };
 
     const res = await makePostRequest(app, '/chats/1/verify/retry');

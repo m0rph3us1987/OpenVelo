@@ -1,0 +1,11 @@
+.env
+workspace/
+repo/
+state/
+/agent-cli
+data/
+swarm/
+gbfs-binary
+.env.*
+!.env.example
+/bin/

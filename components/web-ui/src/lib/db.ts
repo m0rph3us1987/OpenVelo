@@ -1,6 +1,13 @@
 import Database from 'better-sqlite3';
 import path from 'path';
-import type { Project, Job, User, Group } from './types';
+import fs from 'fs';
+import type { InternalProject as Project, Job, User, Group, Workflow, WorkflowKind, WorkflowSummary } from './types';
+import {
+  DEFAULT_BASE_URLS, isReasoningEffort, normalizeReasoningOverrides,
+  type EndpointAuth, type EndpointDialect, type EndpointKind, type ModelRef,
+  type ReasoningEffort, type ReasoningOverrides, type ReasoningPhase,
+} from './llm-endpoints';
+import { parseWorkflowYaml, validateWorkflowStructure, isWorkflowKind, rewriteWorkflowName, WORKFLOW_NAME_RE } from './workflow-validate';
 
 interface RawUser {
   id: number;
@@ -188,8 +195,23 @@ export function migrateChatSessionsMode(db: Database.Database): void {
   }
 }
 
+/**
+ * An earlier, incompatible workflows schema (no kind/is_system columns) would
+ * survive CREATE TABLE IF NOT EXISTS; move it aside so the current one is created.
+ */
+function migrateLegacyWorkflowsTable(db: Database.Database): void {
+  const cols = db.prepare(`PRAGMA table_info(workflows)`).all() as Array<{ name: string }>;
+  if (cols.length === 0 || cols.some(c => c.name === 'kind')) return;
+  const exists = (name: string) => !!db.prepare(`SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?`).get(name);
+  let legacyName = 'workflows__legacy';
+  for (let i = 2; exists(legacyName); i++) legacyName = `workflows__legacy${i}`;
+  db.exec(`ALTER TABLE workflows RENAME TO "${legacyName}"`);
+  console.warn(`[db] renamed incompatible legacy workflows table to ${legacyName}`);
+}
+
 export function initDb(): void {
   const db = getDb();
+  migrateLegacyWorkflowsTable(db);
   db.exec(`
     CREATE TABLE IF NOT EXISTS projects (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -199,20 +221,36 @@ export function initDb(): void {
       repo_host TEXT NOT NULL DEFAULT 'github',
       repo_url TEXT NOT NULL DEFAULT '',
       repo_pat TEXT,
-      docker_image TEXT NOT NULL DEFAULT 'openvelo-agent:linux',
+      docker_image TEXT NOT NULL DEFAULT 'openvelo-agent2:linux',
       docker_image_tester TEXT NOT NULL DEFAULT 'openvelo-tester:linux',
+      tester_uses_agent2 INTEGER NOT NULL DEFAULT 0,
+      coder_workflow_id INTEGER,
+      tester_workflow_id INTEGER,
       backend TEXT NOT NULL DEFAULT 'kilo',
       build_cmd TEXT,
       test_cmd TEXT,
       staging_branch TEXT NOT NULL DEFAULT 'staging',
       poll_interval INTEGER NOT NULL DEFAULT 60000,
       agent_max_timeout INTEGER NOT NULL DEFAULT 300,
+      agent_cmd_timeout INTEGER NOT NULL DEFAULT 1800,
       max_parallel_jobs INTEGER NOT NULL DEFAULT 1,
       max_retries INTEGER NOT NULL DEFAULT 3,
       agent_max_retries INTEGER NOT NULL DEFAULT 3,
       remove_deleted_containers INTEGER NOT NULL DEFAULT 1,
+      allow_docker INTEGER NOT NULL DEFAULT 0,
       status TEXT NOT NULL DEFAULT 'stopped',
       pid INTEGER,
+      created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+      updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
+    );
+    CREATE TABLE IF NOT EXISTS workflows (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      name TEXT NOT NULL UNIQUE,
+      kind TEXT NOT NULL CHECK (kind IN ('coder', 'tester')),
+      description TEXT,
+      yaml TEXT NOT NULL,
+      is_system INTEGER NOT NULL DEFAULT 0,
+      created_by INTEGER,
       created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
       updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
     );
@@ -278,19 +316,48 @@ export function initDb(): void {
     INSERT OR IGNORE INTO ui_settings (key, value) VALUES ('security_enabled', 'false');
   `);
 
+  // The legacy providers/models tables (models_url / `kilo models` discovery)
+  // were replaced by llm_endpoints/llm_models; their data is dropped.
+  db.exec(`DROP TABLE IF EXISTS models; DROP TABLE IF EXISTS providers;`);
+
+  // LLM endpoints configured in Settings → LLM Endpoints. `api_key` and
+  // `entra_client_secret` are write-only from the browser's point of view
+  // (see sanitizeLlmEndpoint).
   db.exec(`
-    CREATE TABLE IF NOT EXISTS models (
+    CREATE TABLE IF NOT EXISTS llm_endpoints (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
-      provider TEXT NOT NULL,
-      model_name TEXT NOT NULL,
+      name TEXT NOT NULL UNIQUE COLLATE NOCASE,
+      kind TEXT NOT NULL CHECK (kind IN ('openai_compat', 'anthropic', 'azure_openai', 'azure_foundry', 'anthropic_foundry', 'github_copilot')),
+      dialect TEXT NOT NULL CHECK (dialect IN ('openai_chat', 'openai_responses', 'anthropic')),
+      base_url TEXT NOT NULL DEFAULT '',
+      api_version TEXT NOT NULL DEFAULT '',
+      auth TEXT NOT NULL DEFAULT 'api_key' CHECK (auth IN ('api_key', 'none', 'entra')),
+      api_key TEXT NOT NULL DEFAULT '',
+      api_key_name TEXT NOT NULL DEFAULT '',
+      entra_tenant_id TEXT NOT NULL DEFAULT '',
+      entra_client_id TEXT NOT NULL DEFAULT '',
+      entra_client_secret TEXT NOT NULL DEFAULT '',
+      entra_scope TEXT NOT NULL DEFAULT '',
+      enabled INTEGER NOT NULL DEFAULT 1,
       created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
       updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
-    )
+    );
+    CREATE TABLE IF NOT EXISTS llm_models (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      endpoint_id INTEGER NOT NULL REFERENCES llm_endpoints(id) ON DELETE CASCADE,
+      model_id TEXT NOT NULL,
+      display_name TEXT NOT NULL DEFAULT '',
+      dialect TEXT NOT NULL DEFAULT '' CHECK (dialect IN ('', 'openai_chat', 'openai_responses', 'anthropic')),
+      context_tokens INTEGER NOT NULL CHECK (context_tokens >= 2048),
+      max_output_tokens INTEGER,
+      supports_reasoning INTEGER NOT NULL DEFAULT 0,
+      reasoning_effort TEXT NOT NULL DEFAULT '' CHECK (reasoning_effort IN ('', 'none', 'minimal', 'low', 'medium', 'high')),
+      enabled INTEGER NOT NULL DEFAULT 1,
+      created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+      updated_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+      UNIQUE(endpoint_id, model_id)
+    );
   `);
-  // Enforce uniqueness on (provider, model_name) so concurrent refreshes
-  // and ad-hoc upserts cannot create duplicate rows. The index is created
-  // idempotently so existing databases pick it up on next startup.
-  db.exec(`CREATE UNIQUE INDEX IF NOT EXISTS idx_models_provider_model ON models(provider, model_name)`);
 
   db.exec(`
     CREATE TABLE IF NOT EXISTS chat_sessions (
@@ -495,6 +562,7 @@ export function initDb(): void {
     `ALTER TABLE plan_jobs ADD COLUMN block_id INTEGER REFERENCES plan_blocks(id) ON DELETE SET NULL`,
     `ALTER TABLE plan_jobs ADD COLUMN block_sequence INTEGER DEFAULT 0`,
     `ALTER TABLE projects ADD COLUMN docker_image_tester TEXT NOT NULL DEFAULT 'openvelo-tester:linux'`,
+    `ALTER TABLE projects ADD COLUMN tester_uses_agent2 INTEGER NOT NULL DEFAULT 0`,
     `ALTER TABLE jobs ADD COLUMN type TEXT NOT NULL DEFAULT 'implementation'`,
     `ALTER TABLE jobs ADD COLUMN vnc_host_port INTEGER`,
     `ALTER TABLE jobs ADD COLUMN test_plan_markdown TEXT NOT NULL DEFAULT ''`,
@@ -505,12 +573,36 @@ export function initDb(): void {
     `ALTER TABLE jobs ADD COLUMN summary TEXT`,
     `ALTER TABLE jobs ADD COLUMN passed_tests TEXT`,
     `ALTER TABLE plan_jobs ADD COLUMN depends_on TEXT NOT NULL DEFAULT '[]'`,
+    // Workflow selection per project; NULL = system workflow of that kind.
+    `ALTER TABLE projects ADD COLUMN coder_workflow_id INTEGER`,
+    `ALTER TABLE projects ADD COLUMN tester_workflow_id INTEGER`,
+    // JSON object phase → reasoning effort (see REASONING_PHASES).
+    `ALTER TABLE projects ADD COLUMN reasoning_overrides TEXT NOT NULL DEFAULT '{}'`,
+    `ALTER TABLE llm_models ADD COLUMN dialect TEXT NOT NULL DEFAULT '' CHECK (dialect IN ('', 'openai_chat', 'openai_responses', 'anthropic'))`,
+    `ALTER TABLE projects ADD COLUMN allow_docker INTEGER NOT NULL DEFAULT 0`,
+    // Bound for setup.sh / build / test commands (AGENT_CMD_TIMEOUT in the
+    // agent container). The agent's own default is 300s; projects with a slow
+    // build raise it here.
+    `ALTER TABLE projects ADD COLUMN agent_cmd_timeout INTEGER NOT NULL DEFAULT 1800`,
   ];
   for (const sql of migrations) {
     try { db.exec(sql); } catch { /* ignore */ }
   }
   try {
     db.exec(`UPDATE jobs SET depends_on = json_array(depends_on) WHERE depends_on IS NOT NULL AND depends_on NOT LIKE '[%'`);
+  } catch { /* ignore */ }
+  try {
+    db.exec(`
+      UPDATE llm_models
+      SET dialect = 'openai_responses'
+      WHERE (dialect IS NULL OR dialect = '') AND (
+        model_id LIKE 'gpt-5%' OR model_id LIKE 'gpt-6%' OR model_id LIKE 'o1%' OR model_id LIKE 'o3%'
+      ) AND endpoint_id IN (SELECT id FROM llm_endpoints WHERE kind = 'github_copilot')
+    `);
+  } catch { /* ignore */ }
+  // All jobs run on agent2; the legacy agent image cannot run them anymore.
+  try {
+    db.exec(`UPDATE projects SET docker_image = '${DEFAULT_AGENT_IMAGE}' WHERE docker_image IN ('openvelo-agent:linux', '')`);
   } catch { /* ignore */ }
 
   try {
@@ -535,24 +627,43 @@ export function getProjectByName(name: string): Project | undefined {
   return db.prepare('SELECT * FROM projects WHERE name = ? COLLATE NOCASE').get(name) as Project | undefined;
 }
 
-export function createProject(data: Omit<Project, 'id' | 'created_at' | 'updated_at'>): Project {
+export const DEFAULT_AGENT_IMAGE = 'openvelo-agent2:linux';
+
+export type CreateProjectInput = Omit<Project, 'id' | 'created_at' | 'updated_at' | 'coder_workflow_id' | 'tester_workflow_id' | 'backend' | 'reasoning_overrides' | 'allow_docker'>
+  & Partial<Pick<Project, 'coder_workflow_id' | 'tester_workflow_id' | 'backend' | 'allow_docker'>>
+  & { reasoning_overrides?: ReasoningOverrides | string };
+
+export function createProject(data: CreateProjectInput): Project {
   const db = getDb();
+  const { coder_workflow_id, tester_workflow_id, backend, ...fields } = data;
   const result = db.prepare(`
     INSERT INTO projects (name, password_hash, port,
-      repo_host, repo_url, repo_pat, docker_image, docker_image_tester, backend,
-      default_model, execution_model, blueprint_model, analyzer_model, chat_model, requirement_model, planning_model, review_model, documentation_model,
-      build_cmd, test_cmd, staging_branch, poll_interval, agent_max_timeout, max_parallel_jobs, max_retries, agent_max_retries, remove_deleted_containers,
+      repo_host, repo_url, repo_pat, docker_image,
+      default_model, execution_model, blueprint_model, analyzer_model, chat_model, requirement_model, planning_model, review_model, documentation_model, reasoning_overrides,
+      build_cmd, test_cmd, staging_branch, poll_interval, agent_max_timeout, agent_cmd_timeout, max_parallel_jobs, max_retries, agent_max_retries, remove_deleted_containers, allow_docker,
       status, pid)
     VALUES (@name, @password_hash, @port,
-      @repo_host, @repo_url, @repo_pat, @docker_image, @docker_image_tester, @backend,
-      @default_model, @execution_model, @blueprint_model, @analyzer_model, @chat_model, @requirement_model, @planning_model, @review_model, @documentation_model,
-      @build_cmd, @test_cmd, @staging_branch, @poll_interval, @agent_max_timeout, @max_parallel_jobs, @max_retries, @agent_max_retries, @remove_deleted_containers,
+      @repo_host, @repo_url, @repo_pat, @docker_image,
+      @default_model, @execution_model, @blueprint_model, @analyzer_model, @chat_model, @requirement_model, @planning_model, @review_model, @documentation_model, @reasoning_overrides,
+      @build_cmd, @test_cmd, @staging_branch, @poll_interval, @agent_max_timeout, @agent_cmd_timeout, @max_parallel_jobs, @max_retries, @agent_max_retries, @remove_deleted_containers, @allow_docker,
       @status, @pid)
   `).run({
-    ...data,
-    docker_image_tester: data.docker_image_tester || 'openvelo-tester:linux',
+    ...fields,
+    docker_image: fields.docker_image || DEFAULT_AGENT_IMAGE,
+    allow_docker: fields.allow_docker ? 1 : 0,
+    // Defaults for the call sites that do not set them (the column defaults
+    // only apply when the column is omitted from the INSERT).
+    agent_max_timeout: fields.agent_max_timeout ?? 300,
+    agent_cmd_timeout: fields.agent_cmd_timeout ?? 1800,
+    reasoning_overrides: JSON.stringify(normalizeReasoningOverrides(fields.reasoning_overrides)),
   });
-  return getProject(result.lastInsertRowid as number)!;
+  const id = result.lastInsertRowid as number;
+  // Only touch the workflow columns when set, so schemas without them still work.
+  if (coder_workflow_id != null || tester_workflow_id != null) {
+    updateProject(id, { coder_workflow_id: coder_workflow_id ?? null, tester_workflow_id: tester_workflow_id ?? null });
+  }
+  if (backend) updateProject(id, { backend });
+  return getProject(id)!;
 }
 
 export function updateProject(id: number, data: Partial<Omit<Project, 'id' | 'created_at'>>): Project | undefined {
@@ -951,84 +1062,349 @@ export function setUiSetting(key: string, value: string): void {
   db.prepare('INSERT OR REPLACE INTO ui_settings (key, value) VALUES (?, ?)').run(key, value);
 }
 
-// --- Models ---
+// --- LLM endpoints & models ---
 
-export interface Model {
+export interface LlmEndpoint {
   id: number;
-  provider: string;
-  model_name: string;
+  name: string;
+  kind: EndpointKind;
+  dialect: EndpointDialect;
+  base_url: string;
+  api_version: string;
+  auth: EndpointAuth;
+  api_key: string;
+  /** Header carrying the key; '' = the kind's default header. */
+  api_key_name: string;
+  entra_tenant_id: string;
+  entra_client_id: string;
+  entra_client_secret: string;
+  entra_scope: string;
+  enabled: boolean;
   created_at: string;
   updated_at: string;
 }
 
-export function getAllModels(): Model[] {
-  const db = getDb();
-  return db.prepare('SELECT * FROM models ORDER BY provider ASC, model_name ASC').all() as Model[];
+export interface LlmModel {
+  id: number;
+  endpoint_id: number;
+  model_id: string;
+  display_name: string;
+  dialect: EndpointDialect | '';
+  context_tokens: number;
+  max_output_tokens: number | null;
+  supports_reasoning: boolean;
+  /** Default effort of this model; '' = not set (omitted in requests). */
+  reasoning_effort: ReasoningEffort;
+  enabled: boolean;
+  created_at: string;
+  updated_at: string;
 }
 
-export function getModel(id: number): Model | undefined {
-  const db = getDb();
-  return db.prepare('SELECT * FROM models WHERE id = ?').get(id) as Model | undefined;
+export type LlmEndpointInput = Partial<Omit<LlmEndpoint, 'id' | 'created_at' | 'updated_at'>>;
+export type LlmModelInput = Partial<Omit<LlmModel, 'id' | 'endpoint_id' | 'created_at' | 'updated_at'>>;
+
+const ENDPOINT_FIELDS = [
+  'name', 'kind', 'dialect', 'base_url', 'api_version', 'auth', 'api_key', 'api_key_name',
+  'entra_tenant_id', 'entra_client_id', 'entra_client_secret', 'entra_scope', 'enabled',
+] as const;
+const MODEL_FIELDS = ['model_id', 'display_name', 'dialect', 'context_tokens', 'max_output_tokens', 'supports_reasoning', 'reasoning_effort', 'enabled'] as const;
+
+type Row = Record<string, unknown>;
+
+function mapEndpoint(row: Row | undefined): LlmEndpoint | undefined {
+  return row ? { ...(row as unknown as LlmEndpoint), enabled: row.enabled === 1 } : undefined;
 }
 
-export function upsertModel(provider: string, modelName: string): Model {
-  const trimmedProvider = provider.trim();
-  const trimmedModelName = modelName.trim();
-  if (!trimmedProvider || !trimmedModelName) {
-    throw new Error(`Invalid model data: provider="${trimmedProvider}", modelName="${trimmedModelName}"`);
-  }
-  const db = getDb();
-  // INSERT OR IGNORE relies on the UNIQUE INDEX on (provider, model_name)
-  // and is a single atomic statement — safer under concurrent refreshes
-  // than a SELECT-then-INSERT pattern.
-  const result = db.prepare(`
-    INSERT OR IGNORE INTO models (provider, model_name)
-    VALUES (@provider, @model_name)
-  `).run({ provider: trimmedProvider, model_name: trimmedModelName });
-  return getModel(result.lastInsertRowid as number) ?? db.prepare('SELECT * FROM models WHERE provider = ? AND model_name = ?').get(trimmedProvider, trimmedModelName) as Model;
+function mapModel(row: Row | undefined): LlmModel | undefined {
+  return row
+    ? {
+        ...(row as unknown as LlmModel),
+        dialect: (row.dialect as EndpointDialect) ?? '',
+        supports_reasoning: row.supports_reasoning === 1,
+        enabled: row.enabled === 1,
+      }
+    : undefined;
 }
 
-export function deleteModel(id: number): void {
-  const db = getDb();
-  db.prepare('DELETE FROM models WHERE id = ?').run(id);
+function toSqlValue(value: unknown): unknown {
+  return typeof value === 'boolean' ? (value ? 1 : 0) : value;
 }
 
-export function refreshModels(output: string): Model[] {
-  const lines = output.trim().split('\n').filter(line => line.includes('/'));
-  // `kilo models` outputs lines like
-  //   kilo/<provider>/<model>     (3 parts; <provider> may itself contain '/')
-  //   <provider>/<model>           (2 parts; legacy / direct upstream format)
-  // The provider is the second-to-last path segment and the model is the
-  // last segment. Splitting on the LAST '/' (the previous implementation)
-  // broke 3-part lines like `kilo/anthropic/claude-3-haiku`, producing
-  // provider='kilo/anthropic', model='claude-3-haiku' — which then leaked
-  // into the DB as rows with provider='kilo/anthropic' and persisted
-  // across container restarts, making the catalogue appear stale even
-  // after a manual refresh.
-  const parsed = lines.map((line) => {
-    const parts = line.split('/');
-    const modelName = parts[parts.length - 1];
-    const provider = parts[parts.length - 2];
-    return { provider, modelName };
-  });
+export function listLlmEndpoints(): LlmEndpoint[] {
+  return (getDb().prepare('SELECT * FROM llm_endpoints ORDER BY name COLLATE NOCASE ASC').all() as Row[]).map((r) => mapEndpoint(r)!);
+}
 
+export function getLlmEndpoint(id: number): LlmEndpoint | undefined {
+  return mapEndpoint(getDb().prepare('SELECT * FROM llm_endpoints WHERE id = ?').get(id) as Row | undefined);
+}
+
+export function getLlmEndpointByName(name: string): LlmEndpoint | undefined {
+  return mapEndpoint(getDb().prepare('SELECT * FROM llm_endpoints WHERE name = ? COLLATE NOCASE').get(name) as Row | undefined);
+}
+
+export function createLlmEndpoint(data: LlmEndpointInput & { name: string; kind: EndpointKind; dialect: EndpointDialect }): LlmEndpoint {
+  const values = Object.fromEntries(ENDPOINT_FIELDS.map((f) => [f, toSqlValue(data[f] ?? (f === 'enabled' ? true : f === 'auth' ? 'api_key' : ''))]));
+  const result = getDb().prepare(`
+    INSERT INTO llm_endpoints (${ENDPOINT_FIELDS.join(', ')})
+    VALUES (${ENDPOINT_FIELDS.map((f) => `@${f}`).join(', ')})
+  `).run(values);
+  return getLlmEndpoint(result.lastInsertRowid as number)!;
+}
+
+/**
+ * Fields left undefined are unchanged. Renaming rewrites the project model
+ * columns that reference `<oldName>/...` so projects keep their selection.
+ */
+export function updateLlmEndpoint(id: number, data: LlmEndpointInput): LlmEndpoint | undefined {
   const db = getDb();
-  const existing = db.prepare('SELECT * FROM models').all() as Model[];
-  const newKeys = new Set(parsed.map(p => `${p.provider}::${p.modelName}`));
-
-  for (const model of existing) {
-    const key = `${model.provider}::${model.model_name}`;
-    if (!newKeys.has(key)) {
-      db.prepare('DELETE FROM models WHERE id = ?').run(model.id);
+  const updates = ENDPOINT_FIELDS.filter((field) => data[field] !== undefined);
+  db.transaction(() => {
+    const existing = getLlmEndpoint(id);
+    if (!existing || updates.length === 0) return;
+    const values = Object.fromEntries(updates.map((field) => [field, toSqlValue(data[field])]));
+    db.prepare(`UPDATE llm_endpoints SET ${updates.map((f) => `${f} = @${f}`).join(', ')}, updated_at = CURRENT_TIMESTAMP WHERE id = @id`)
+      .run({ ...values, id });
+    if (data.name !== undefined && data.name !== existing.name) {
+      const oldPrefix = `${existing.name.toLowerCase()}/`;
+      for (const column of PROJECT_MODEL_COLUMNS) {
+        db.prepare(`
+          UPDATE projects SET ${column} = @newName || substr(${column}, @len + 1)
+          WHERE lower(substr(${column}, 1, @len)) = @oldPrefix
+        `).run({ newName: `${data.name}/`, len: oldPrefix.length, oldPrefix });
+      }
     }
-  }
+  })();
+  return getLlmEndpoint(id);
+}
 
-  for (const { provider, modelName } of parsed) {
-    if (!provider || !modelName) continue;
-    upsertModel(provider, modelName);
-  }
+export function deleteLlmEndpoint(id: number): void {
+  const db = getDb();
+  db.transaction(() => {
+    db.prepare('DELETE FROM llm_models WHERE endpoint_id = ?').run(id);
+    db.prepare('DELETE FROM llm_endpoints WHERE id = ?').run(id);
+  })();
+}
 
-  return getAllModels();
+export function listLlmModels(endpointId?: number): LlmModel[] {
+  const rows = endpointId === undefined
+    ? getDb().prepare('SELECT * FROM llm_models ORDER BY endpoint_id, model_id COLLATE NOCASE').all()
+    : getDb().prepare('SELECT * FROM llm_models WHERE endpoint_id = ? ORDER BY model_id COLLATE NOCASE').all(endpointId);
+  return (rows as Row[]).map((r) => mapModel(r)!);
+}
+
+export function getLlmModel(id: number): LlmModel | undefined {
+  return mapModel(getDb().prepare('SELECT * FROM llm_models WHERE id = ?').get(id) as Row | undefined);
+}
+
+export function createLlmModel(endpointId: number, data: LlmModelInput & { model_id: string; context_tokens: number }): LlmModel {
+  const defaults: Record<(typeof MODEL_FIELDS)[number], unknown> = {
+    model_id: data.model_id,
+    display_name: '',
+    dialect: '',
+    context_tokens: data.context_tokens,
+    max_output_tokens: null,
+    supports_reasoning: false,
+    reasoning_effort: '',
+    enabled: true,
+  };
+  const values = Object.fromEntries(MODEL_FIELDS.map((f) => [f, toSqlValue(data[f] ?? defaults[f])]));
+  const result = getDb().prepare(`
+    INSERT INTO llm_models (endpoint_id, ${MODEL_FIELDS.join(', ')})
+    VALUES (@endpoint_id, ${MODEL_FIELDS.map((f) => `@${f}`).join(', ')})
+  `).run({ ...values, endpoint_id: endpointId });
+  return getLlmModel(result.lastInsertRowid as number)!;
+}
+
+export function createLlmModelsBulk(
+  endpointId: number,
+  models: (LlmModelInput & { model_id: string; context_tokens: number })[],
+): LlmModel[] {
+  const db = getDb();
+  const insert = db.prepare(`
+    INSERT OR IGNORE INTO llm_models (endpoint_id, ${MODEL_FIELDS.join(', ')})
+    VALUES (@endpoint_id, ${MODEL_FIELDS.map((f) => `@${f}`).join(', ')})
+  `);
+  db.transaction(() => {
+    for (const data of models) {
+      const defaults: Record<(typeof MODEL_FIELDS)[number], unknown> = {
+        model_id: data.model_id,
+        display_name: '',
+        dialect: '',
+        context_tokens: data.context_tokens,
+        max_output_tokens: null,
+        supports_reasoning: false,
+        reasoning_effort: '',
+        enabled: true,
+      };
+      const values = Object.fromEntries(MODEL_FIELDS.map((f) => [f, toSqlValue(data[f] ?? defaults[f])]));
+      insert.run({ ...values, endpoint_id: endpointId });
+    }
+  })();
+  return listLlmModels(endpointId);
+}
+
+/** Fields left undefined are unchanged (`max_output_tokens: null` clears it). */
+export function updateLlmModel(id: number, data: LlmModelInput): LlmModel | undefined {
+  const updates = MODEL_FIELDS.filter((field) => data[field] !== undefined);
+  if (updates.length > 0) {
+    const values = Object.fromEntries(updates.map((field) => [field, toSqlValue(data[field])]));
+    getDb().prepare(`UPDATE llm_models SET ${updates.map((f) => `${f} = @${f}`).join(', ')}, updated_at = CURRENT_TIMESTAMP WHERE id = @id`)
+      .run({ ...values, id });
+  }
+  return getLlmModel(id);
+}
+
+export function deleteLlmModel(id: number): void {
+  getDb().prepare('DELETE FROM llm_models WHERE id = ?').run(id);
+}
+
+/** Every stored endpoint secret, for diagnostic redaction. */
+export function listLlmEndpointSecrets(): string[] {
+  return listLlmEndpoints().flatMap((e) => [e.api_key, e.entra_client_secret]).filter(Boolean);
+}
+
+/** Enabled models of enabled endpoints, as offered in the project model selects. */
+export function listModelRefs(): ModelRef[] {
+  const rows = getDb().prepare(`
+    SELECT e.name AS endpoint, m.model_id, m.display_name, m.context_tokens, m.supports_reasoning, m.reasoning_effort
+    FROM llm_models m JOIN llm_endpoints e ON e.id = m.endpoint_id
+    WHERE m.enabled = 1 AND e.enabled = 1
+    ORDER BY e.name COLLATE NOCASE, m.model_id COLLATE NOCASE
+  `).all() as Row[];
+  return rows.map((r) => ({
+    value: `${r.endpoint}/${r.model_id}`,
+    endpoint: r.endpoint as string,
+    model_id: r.model_id as string,
+    display_name: r.display_name as string,
+    context_tokens: r.context_tokens as number,
+    supports_reasoning: r.supports_reasoning === 1,
+    reasoning_effort: r.reasoning_effort as ReasoningEffort,
+  }));
+}
+
+/**
+ * Fully resolved endpoint for one model, in the shared contract's JSON shape
+ * (configure.config.llm_phases.<phase> and the agent2 session-server
+ * "endpoint"). Contains secrets: never log it or return it to a browser.
+ */
+export interface LlmEndpointConfig {
+  provider: string;
+  model: string;
+  kind: EndpointKind;
+  dialect: EndpointDialect;
+  base_url: string;
+  api_version: string;
+  auth: EndpointAuth;
+  api_key: string;
+  api_key_name: string;
+  entra_tenant_id: string;
+  entra_client_id: string;
+  entra_client_secret: string;
+  entra_scope: string;
+  context_tokens: number;
+  max_output_tokens: number | null;
+  /** Already resolved: project phase override > model default; '' = omit. */
+  reasoning_effort: ReasoningEffort;
+}
+
+/** `null` = the phase model does not resolve to an enabled endpoint/model. */
+export interface LlmPhases {
+  blueprint: LlmEndpointConfig | null;
+  execution: LlmEndpointConfig | null;
+  review: LlmEndpointConfig | null;
+  documentation: LlmEndpointConfig | null;
+}
+
+/**
+ * Resolve a `<endpointName>/<modelId>` reference (split on the FIRST '/',
+ * endpoint name case-insensitive) to its endpoint config. Returns null when
+ * the endpoint or model is unknown or disabled. `effortOverride` (when
+ * non-empty) replaces the model's default effort; models without reasoning
+ * support always get ''.
+ */
+export function resolveEndpointConfig(modelRef: string, effortOverride?: string): LlmEndpointConfig | null {
+  const slash = modelRef.indexOf('/');
+  if (slash <= 0) return null;
+  const modelId = modelRef.slice(slash + 1);
+  if (!modelId) return null;
+  const endpoint = getLlmEndpointByName(modelRef.slice(0, slash));
+  if (!endpoint || !endpoint.enabled) return null;
+  const model = mapModel(getDb().prepare('SELECT * FROM llm_models WHERE endpoint_id = ? AND model_id = ?').get(endpoint.id, modelId) as Row | undefined);
+  if (!model || !model.enabled) return null;
+  const override = isReasoningEffort(effortOverride) ? effortOverride : '';
+  return {
+    provider: endpoint.name,
+    model: model.model_id,
+    kind: endpoint.kind,
+    dialect: (model.dialect && model.dialect.trim()) ? (model.dialect as EndpointDialect) : endpoint.dialect,
+    base_url: endpoint.kind === 'github_copilot'
+      ? DEFAULT_BASE_URLS.github_copilot
+      : endpoint.base_url || DEFAULT_BASE_URLS[endpoint.kind],
+    api_version: endpoint.api_version,
+    auth: endpoint.auth,
+    api_key: endpoint.api_key,
+    api_key_name: endpoint.api_key_name,
+    entra_tenant_id: endpoint.entra_tenant_id,
+    entra_client_id: endpoint.entra_client_id,
+    entra_client_secret: endpoint.entra_client_secret,
+    entra_scope: endpoint.entra_scope,
+    context_tokens: model.context_tokens,
+    max_output_tokens: model.max_output_tokens,
+    reasoning_effort: model.supports_reasoning ? (override || model.reasoning_effort) : '',
+  };
+}
+
+/** Project columns holding `<endpoint>/<model>` references, by phase. */
+const PHASE_MODEL_COLUMN: Record<ReasoningPhase, keyof ProjectModels> = {
+  default: 'default_model',
+  chat: 'chat_model',
+  analyzer: 'analyzer_model',
+  requirement: 'requirement_model',
+  planning: 'planning_model',
+  blueprint: 'blueprint_model',
+  execution: 'execution_model',
+  review: 'review_model',
+  documentation: 'documentation_model',
+};
+const PROJECT_MODEL_COLUMNS = Object.values(PHASE_MODEL_COLUMN);
+
+export function getProjectReasoningOverrides(projectId: number): ReasoningOverrides {
+  return normalizeReasoningOverrides(getProject(projectId)?.reasoning_overrides);
+}
+
+/**
+ * Resolve the endpoint for one project phase: the phase model (falling back
+ * to the default model, see getProjectModels) with the reasoning effort
+ * resolved as phase override > default-model override (only when the phase
+ * inherits the default model) > model default.
+ *
+ * Planning stages use phases chat / analyzer / requirement / planning; the
+ * agent phases are blueprint / execution / review / documentation. Returns
+ * null when the project has no default model or the model doesn't resolve.
+ * Contains secrets: never log it or return it to a browser.
+ */
+export function resolveProjectPhaseEndpoint(projectId: number, phase: ReasoningPhase): LlmEndpointConfig | null {
+  const project = getProject(projectId);
+  if (!project || !project.default_model) return null;
+  const models = getProjectModels(projectId);
+  const overrides = normalizeReasoningOverrides(project.reasoning_overrides);
+  const column = PHASE_MODEL_COLUMN[phase];
+  const inheritsDefault = phase === 'default' || !project[column];
+  const effort = overrides[phase] || (inheritsDefault ? overrides.default : '') || '';
+  return resolveEndpointConfig(models[column], effort);
+}
+
+/**
+ * Resolve the agent phase models to endpoint configs for the orchestrator
+ * configure payload (`llm_phases`). Contains secrets.
+ */
+export function resolveProjectLlm(projectId: number): LlmPhases {
+  return {
+    blueprint: resolveProjectPhaseEndpoint(projectId, 'blueprint'),
+    execution: resolveProjectPhaseEndpoint(projectId, 'execution'),
+    review: resolveProjectPhaseEndpoint(projectId, 'review'),
+    documentation: resolveProjectPhaseEndpoint(projectId, 'documentation'),
+  };
 }
 
 export interface ProjectModels {
@@ -2066,4 +2442,201 @@ export function saveDomainAnswer(data: {
 export function getDomainAnswersByChatId(chatId: number): DomainAnswerRow[] {
   const db = getDb();
   return db.prepare('SELECT * FROM domain_answers WHERE chat_id = ?').all(chatId) as DomainAnswerRow[];
+}
+// ─── Workflows ────────────────────────────────────────────────────────────────
+
+export interface WorkflowInput {
+  name: string;
+  kind: WorkflowKind;
+  description: string | null;
+  yaml: string;
+}
+
+export interface WorkflowFallbackProject {
+  id: number;
+  name: string;
+  slot: WorkflowKind;
+}
+
+export interface ResolvedJobWorkflow {
+  name: string;
+  kind: WorkflowKind;
+  yaml: string;
+}
+
+/** Directory holding the system workflow YAML files (components/web-ui/workflows). */
+export function defaultWorkflowsDir(): string {
+  if (process.env.OPENVELO_WORKFLOWS_DIR) return path.resolve(process.env.OPENVELO_WORKFLOWS_DIR);
+  const candidates = [
+    path.resolve(__dirname, '..', '..', 'workflows'),
+    path.resolve(process.cwd(), 'workflows'),
+  ];
+  return candidates.find((dir) => fs.existsSync(dir)) ?? candidates[0];
+}
+
+export function listWorkflows(): WorkflowSummary[] {
+  const db = getDb();
+  return db.prepare(`
+    SELECT w.id, w.name, w.kind, w.description, w.is_system, w.updated_at,
+      (SELECT COUNT(*) FROM projects p
+        WHERE (w.kind = 'coder' AND p.coder_workflow_id = w.id)
+           OR (w.kind = 'tester' AND p.tester_workflow_id = w.id)) AS used_by_projects
+    FROM workflows w
+    ORDER BY w.kind, w.is_system DESC, w.name
+  `).all() as WorkflowSummary[];
+}
+
+export function getWorkflow(id: number): Workflow | undefined {
+  return getDb().prepare('SELECT * FROM workflows WHERE id = ?').get(id) as Workflow | undefined;
+}
+
+export function getWorkflowByName(name: string): Workflow | undefined {
+  return getDb().prepare('SELECT * FROM workflows WHERE name = ?').get(name) as Workflow | undefined;
+}
+
+export function getSystemWorkflow(kind: WorkflowKind): Workflow | undefined {
+  return getDb()
+    .prepare('SELECT * FROM workflows WHERE is_system = 1 AND kind = ? ORDER BY (name = ?) DESC, id LIMIT 1')
+    .get(kind, kind) as Workflow | undefined;
+}
+
+/** Returns `base` or the first free `base-N` variant that is still a valid slug. */
+export function uniqueWorkflowName(base: string, excludeId?: number): string {
+  const taken = (name: string) => {
+    const row = getWorkflowByName(name);
+    return !!row && row.id !== excludeId;
+  };
+  const trimmed = base.slice(0, 64);
+  if (!taken(trimmed)) return trimmed;
+  for (let n = 2; ; n++) {
+    const suffix = `-${n}`;
+    const candidate = `${base.slice(0, 64 - suffix.length)}${suffix}`;
+    if (!taken(candidate)) return candidate;
+  }
+}
+
+export function createWorkflow(data: WorkflowInput & { is_system?: boolean; created_by?: number | null }): Workflow {
+  const result = getDb().prepare(`
+    INSERT INTO workflows (name, kind, description, yaml, is_system, created_by)
+    VALUES (@name, @kind, @description, @yaml, @is_system, @created_by)
+  `).run({
+    name: data.name,
+    kind: data.kind,
+    description: data.description ?? null,
+    yaml: data.yaml,
+    is_system: data.is_system ? 1 : 0,
+    created_by: data.created_by ?? null,
+  });
+  return getWorkflow(result.lastInsertRowid as number)!;
+}
+
+/** Updates a workflow; a kind change detaches projects that used it in the old slot. */
+export function updateWorkflow(id: number, data: WorkflowInput): Workflow | undefined {
+  const db = getDb();
+  const existing = getWorkflow(id);
+  if (!existing) return undefined;
+  db.transaction(() => {
+    db.prepare(`
+      UPDATE workflows SET name = @name, kind = @kind, description = @description, yaml = @yaml,
+        updated_at = CURRENT_TIMESTAMP
+      WHERE id = @id
+    `).run({ id, name: data.name, kind: data.kind, description: data.description ?? null, yaml: data.yaml });
+    if (existing.kind !== data.kind) {
+      const column = existing.kind === 'coder' ? 'coder_workflow_id' : 'tester_workflow_id';
+      db.prepare(`UPDATE projects SET ${column} = NULL WHERE ${column} = ?`).run(id);
+    }
+  })();
+  return getWorkflow(id);
+}
+
+/** Deletes a workflow; projects using it fall back to the system default. */
+export function deleteWorkflow(id: number): WorkflowFallbackProject[] {
+  const db = getDb();
+  return db.transaction(() => {
+    const coder = db.prepare('SELECT id, name FROM projects WHERE coder_workflow_id = ?').all(id) as { id: number; name: string }[];
+    const tester = db.prepare('SELECT id, name FROM projects WHERE tester_workflow_id = ?').all(id) as { id: number; name: string }[];
+    db.prepare('UPDATE projects SET coder_workflow_id = NULL WHERE coder_workflow_id = ?').run(id);
+    db.prepare('UPDATE projects SET tester_workflow_id = NULL WHERE tester_workflow_id = ?').run(id);
+    db.prepare('DELETE FROM workflows WHERE id = ?').run(id);
+    return [
+      ...coder.map((p) => ({ ...p, slot: 'coder' as const })),
+      ...tester.map((p) => ({ ...p, slot: 'tester' as const })),
+    ];
+  })();
+}
+
+/**
+ * Workflow a job runs: test jobs use the project's tester slot, all others the
+ * coder slot. An unset, missing or wrong-kind selection falls back to the
+ * system workflow of that kind; null when there is none.
+ */
+export function resolveJobWorkflow(
+  project: Pick<Project, 'coder_workflow_id' | 'tester_workflow_id'> | null | undefined,
+  job: Pick<Job, 'type'>,
+): ResolvedJobWorkflow | null {
+  const kind: WorkflowKind = job.type === 'test' ? 'tester' : 'coder';
+  const selectedId = kind === 'tester' ? project?.tester_workflow_id : project?.coder_workflow_id;
+  let workflow = selectedId != null ? getWorkflow(selectedId) : undefined;
+  if (!workflow || workflow.kind !== kind) workflow = getSystemWorkflow(kind);
+  if (!workflow) return null;
+  return { name: workflow.name, kind: workflow.kind, yaml: workflow.yaml };
+}
+
+/**
+ * Upserts every *.yaml/*.yml in `dir` as a system workflow, overwriting the
+ * stored yaml/kind/description. A custom workflow occupying a system name is
+ * renamed to `<name>-custom` first. Returns the names seeded.
+ */
+export function seedSystemWorkflows(dir: string = defaultWorkflowsDir()): string[] {
+  let files: string[];
+  try {
+    files = fs.readdirSync(dir).filter((f) => /\.ya?ml$/i.test(f)).sort();
+  } catch {
+    console.warn(`[workflows] system workflow directory not found: ${dir}`);
+    return [];
+  }
+  const db = getDb();
+  const seeded: string[] = [];
+  for (const file of files) {
+    const filePath = path.join(dir, file);
+    let text: string;
+    try {
+      text = fs.readFileSync(filePath, 'utf8');
+    } catch (err) {
+      console.warn(`[workflows] cannot read ${filePath}:`, err);
+      continue;
+    }
+    const { doc, errors } = parseWorkflowYaml(text);
+    if (!doc) {
+      console.warn(`[workflows] skipping ${file}: ${errors.join('; ')}`);
+      continue;
+    }
+    const { name, kind, description } = doc;
+    if (typeof name !== 'string' || !WORKFLOW_NAME_RE.test(name) || !isWorkflowKind(kind)) {
+      console.warn(`[workflows] skipping ${file}: invalid name or kind`);
+      continue;
+    }
+    const structureErrors = validateWorkflowStructure(doc);
+    if (structureErrors.length > 0) {
+      console.warn(`[workflows] ${file} has structural problems: ${structureErrors.join('; ')}`);
+    }
+    db.transaction(() => {
+      const existing = getWorkflowByName(name);
+      if (existing && !existing.is_system) {
+        const newName = uniqueWorkflowName(`${name}-custom`);
+        let yaml = existing.yaml;
+        try { yaml = rewriteWorkflowName(existing.yaml, newName); } catch { /* keep stored yaml */ }
+        db.prepare('UPDATE workflows SET name = ?, yaml = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?').run(newName, yaml, existing.id);
+        console.warn(`[workflows] renamed custom workflow "${name}" to "${newName}" (name reserved by a system workflow)`);
+      }
+      db.prepare(`
+        INSERT INTO workflows (name, kind, description, yaml, is_system)
+        VALUES (@name, @kind, @description, @yaml, 1)
+        ON CONFLICT(name) DO UPDATE SET kind = excluded.kind, description = excluded.description,
+          yaml = excluded.yaml, is_system = 1, updated_at = CURRENT_TIMESTAMP
+      `).run({ name, kind, description: typeof description === 'string' ? description : null, yaml: text });
+    })();
+    seeded.push(name);
+  }
+  return seeded;
 }

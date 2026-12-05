@@ -4,7 +4,7 @@ import { SettingsModal } from '@/components/settings/SettingsModal';
 import { ChangePasswordModal } from '@/components/auth/ChangePasswordModal';
 import { useThemeContext } from '@/components/theme/ThemeProvider';
 import { useAuth } from '@/context/AuthContext';
-import { User } from 'lucide-react';
+import { User, Workflow } from 'lucide-react';
 import { cn } from '@/lib/utils';
 
 interface HeaderProps {
@@ -82,6 +82,16 @@ export function Header({ projectName, className }: HeaderProps) {
                 </div>
               )}
             </div>
+          )}
+          {showSettings && (
+            <Link
+              to="/workflows"
+              title="Workflows"
+              aria-label="Workflows"
+              className="p-1.5 rounded-md text-muted-foreground hover:text-foreground hover:bg-accent transition-colors"
+            >
+              <Workflow className="h-5 w-5" />
+            </Link>
           )}
           {showSettings && <SettingsModal />}
           <ChangePasswordModal open={changePasswordOpen} onOpenChange={setChangePasswordOpen} />

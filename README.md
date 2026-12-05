@@ -20,7 +20,7 @@
    * Self-Healing Test Loops: Agents autonomously run your existing test suites, parse the output, and iteratively fix bugs until the build passes.
    * Parallel Processing & Dependency Management: OpenVelo intelligently graphs your backlog, running independent jobs in parallel while strictly enforcing sequential execution for overlapping
       architectural changes to avoid merge conflicts.
-   * Universal LLM Proxy: Bring your own model. All AI interactions are routed through Kilo, allowing you to swap out underlying LLMs for planning, analyzing, and execution. Planning stages route through a local `kilo serve` daemon REST API, while execution agents run in-container and interact with LLMs using a JSON-RPC 2.0 interface via the `kilo acp` subprocess.
+   * Universal LLM Proxy: Bring your own model. Configure any OpenAI-compatible, Anthropic, Azure OpenAI/Foundry or GitHub Copilot endpoint under **Settings → LLM Endpoints** and pick a model per stage for planning, analyzing, and execution. Planning stages run on a local `agent2 -session-server` process (one per planning chat), while execution agents run in-container.
    * Optimized for Linux: Built to leverage the stability and performance of Linux Docker environments for high-concurrency agent orchestration.
 
   Stop managing tasks and start managing outcomes. OpenVelo is open-source and ready to accelerate your repository today.
@@ -56,6 +56,7 @@
   - [Orchestrator](#orchestrator)
   - [Web UI](#web-ui)
   - [Tester](#tester)
+  - [Workflows](#workflows)
   - [GBFS (Git Backed File System)](#gbfs-git-backed-file-system)
 - [Guides / Tutorials](#guides--tutorials)
 
@@ -63,7 +64,7 @@
 
 ## Architecture Overview
 
-OpenVelo consists of three components that work together. All AI interactions are routed through **Kilo** (`kilo serve`), which acts as a unified proxy to the configured LLM provider and model.
+OpenVelo consists of three components that work together. LLM endpoints are configured once under **Settings → LLM Endpoints**; each project selects a model per stage. The planning chat runs on a local agent2 session server (`agent2 -session-server`), the job agents run in their own containers.
 
 ```
 ┌──────────────────────────────────────────────────────────────────────┐
@@ -103,22 +104,18 @@ OpenVelo consists of three components that work together. All AI interactions ar
                                └──────────────┬────────────────────────┘
                                               │ Docker Engine API (DooD)
                                               ▼
-                               ┌───────────────────────────┐     ┌────────────────────────┐
-                               │  Agent Container(s)       │◄───►│  Tester Component      │
-                               │  6-phase lifecycle:       │     │  • Shared network      │
-                               │  Setup → Blueprint →      │     │  • Reliable test runner│
-                               │  [Implementing → Build    │     └────────────────────────┘
-                               │  & Test → Review]* →      │
-                               │  Documenting → Push       │
+                               ┌───────────────────────────┐
+                               │  Agent Container(s)       │
+                               │  agent2 step engine runs  │
+                               │  the project's workflow:  │
+                               │  coder: Setup → Blueprint │
+                               │  → [Implement → Build &   │
+                               │  Test → Review]* → Docs → │
+                               │  Push                     │
+                               │  tester: Setup → Plan →   │
+                               │  Entries → Verdict        │
                                │                           │
-                                │  AI via Kilo serve        │
-                                │  ┌─────────────────────┐  │
-                                │  │ kilo serve          │  │
-                                │  │ → LLM provider/model│  │
-                                │  └─────────────────────┘  │
-                               │                           │
-                               │  openvelo-agent:linux     │
-                               │  or openvelo-agent:wine   │
+                               │  openvelo-agent2:linux    │
                                └───────────────────────────┘
 ```
 
@@ -141,7 +138,7 @@ OpenVelo consists of three components that work together. All AI interactions ar
 | **Node.js v20+**   | Required for all three components                                |
 | **Docker Desktop** | Must be running with Linux containers enabled |
 | **Git**            | Required inside agent containers and on the host                 |
-| **Kilo**           | Installed and authenticated on the host — used as the AI backend |
+| **Go 1.25+ or Docker** | Builds the `agent2` binary used by the planning chat and the host `openvelo-orchestrator` binary (`npm run dev` builds agent2 when stale and always rebuilds the orchestrator) |
 
 ### Docker mode (running as containers)
 
@@ -149,7 +146,6 @@ OpenVelo consists of three components that work together. All AI interactions ar
 | ------------------ | ----------------------------------------------------------------------------------- |
 | **Docker Desktop** | Linux-containers mode (Linux/macOS/WSL2) |
 | **Git**            | On the host only (for cloning this repo)                                            |
-| **Kilo**           | Authenticated on the host — credentials are mounted into the web-ui container       |
 
 ---
 
@@ -182,6 +178,21 @@ npm run dev
 
 Open **http://localhost:5173** in your browser.
 
+Native development binds the API and Vite to **all interfaces** (`0.0.0.0`), so the
+Web-UI is reachable from other machines on the network. Both servers print the
+addresses they answer on — open the printed `Network:` URL, e.g.
+`http://192.168.178.29:5173`. Set `OPENVELO_BIND_HOST=127.0.0.1` to keep the dev
+stack loopback-only. Before starting projects, build the native Go orchestrator with
+`make` in `components/orchestrator`.
+
+> **Security:** user authentication is disabled by default, and a disabled security mode
+> runs every request as a system admin. Binding to all interfaces therefore grants full
+> admin access to anyone who can reach the host. Enable authentication in
+> **Settings → Security**, or set `OPENVELO_BIND_HOST=127.0.0.1`, when the machine is
+> not on a trusted network. Vite also rejects requests whose `Host` header is not an IP
+> address, so use the printed IP — a custom hostname additionally needs
+> `server.allowedHosts` in `components/web-ui/vite.config.ts`.
+
 ---
 
 ### Building Docker Images
@@ -201,7 +212,7 @@ You can also build individual images — see [NPM Scripts](#npm-scripts) for all
 **Prerequisites:**
 - Docker Desktop with Linux containers mode enabled.
 - Create a `.env` file in the root directory (see `.env.example`). Set `OPENVELO_DATA_DIR` to an absolute path on your host (e.g., `/home/user/openvelo-data`).
-- Kilo must be authenticated on the host — the compose file mounts `~/.local/share/kilo/auth.json` and `~/.config/kilo` into the container.
+- Configure at least one LLM endpoint under **Settings → LLM Endpoints** after the first login (the web-ui image ships the `agent2` binary for the planning chat).
 - **Note:** The web-ui container requires FUSE privileges (`/dev/fuse`, `SYS_ADMIN`) to support the new GBFS (Git Backed File System) mounts.
 
 **Execution:**
@@ -209,6 +220,13 @@ You can also build individual images — see [NPM Scripts](#npm-scripts) for all
 docker compose up -d
 ```
 Open **http://localhost:4500** in your browser.
+
+The published UI port binds all interfaces (`0.0.0.0`) so the Web-UI is reachable from
+other machines on the network. Set `OPENVELO_PUBLISH_HOST=127.0.0.1` to publish it on
+loopback only, and enable user authentication before exposing it remotely. Use a
+trusted network or a TLS reverse proxy. The internal container listener remains
+reachable by orchestrators. These settings do not isolate direct worker or raw
+VNC ports, or sandbox workloads with access to Docker and shared filesystems.
 
 ---
 
@@ -224,13 +242,13 @@ All configuration is managed through the **Project Settings** dialog in the Web 
 
 ### Models
 
-OpenVelo uses **Kilo** as a unified AI proxy. The Models tab in the project form is split into two groups: **Web-UI Models** (consumed by the planning chat) and **Agent Models** (forwarded to the orchestrator and applied inside each agent container). You can configure different LLM provider/model combinations for each stage of the pipeline. If a specific model field is left blank, it falls back to the **Default Model**.
+Models come from the endpoints configured under **Settings → LLM Endpoints** (`endpoint/model`). The Models tab in the project form is split into two groups: **Web-UI Models** (consumed by the planning chat) and **Agent Models** (forwarded to the orchestrator and applied inside each agent container). You can configure different LLM provider/model combinations for each stage of the pipeline. If a specific model field is left blank, it falls back to the **Default Model**.
 
 **Web-UI Models**
 
 | Setting             | Description                                                                                    |
 | ------------------- | ---------------------------------------------------------------------------------------------- |
-| Default Model       | Fallback model used when a stage-specific model is not set (e.g. `anthropic/claude-sonnet-4-20250514`) |
+| Default Model       | Fallback model used when a stage-specific model is not set (e.g. `anthropic/claude-sonnet-4-20250514`, i.e. `<endpoint name>/<model id>`) |
 | Analyzer Model      | Model used for repository analysis (planning stages)                                           |
 | Chat Model          | Model used for planning chat conversations                                                     |
 | Requirement Model   | Model used for generating requirements documents                                               |
@@ -258,7 +276,7 @@ OpenVelo uses **Kilo** as a unified AI proxy. The Models tab in the project form
 
 | Setting       | Description                                                             |
 | ------------- | ----------------------------------------------------------------------- |
-| Docker Image  | Image name for agent containers (default: `openvelo-agent:linux`, use `openvelo-agent:wine` for Windows executables) |
+| Docker Image  | Image name for agent containers (default: `openvelo-agent2:linux`) |
 | Build Command | Command to verify implementation (e.g. `npm run build`, `dotnet build`) |
 | Test Command  | Command to run tests (e.g. `npm test`, `dotnet test`)                   |
 
@@ -271,6 +289,9 @@ OpenVelo uses **Kilo** as a unified AI proxy. The Models tab in the project form
 | Agent Build Retries | `3`          | Max implement-test loops inside each agent                                                                                                                                |
 | Agent Timeout       | `1800000` ms | Inactivity watchdog timeout per agent (30 min) — resets on every agent log line; fires if no output is produced for this duration, triggering a checkpoint commit and retry |
 | Remove Deleted Containers | `true` | Automatically deletes successful or user-stopped containers (`docker rm -f`) to save disk space. Failed containers are preserved for debugging. |
+| Allow Docker Access | `false` | Mounts the host Docker socket (`/var/run/docker.sock`, override with `OPENVELO_DOCKER_SOCKET_HOST_PATH` on the orchestrator) into Linux agent/tester containers so they can `docker build`/`docker run`/`docker compose` their deliverables. Agents are told to run containers with `--network container:$HOSTNAME` and test on `localhost`, and not to bind-mount paths (they would resolve on the host). Everything an agent creates is labelled (`openvelo.agent`, compose project = agent container name) and removed — containers, images, networks, volumes — when the job ends. **Security:** socket access is root-equivalent on the host; enable only for trusted projects. |
+| Coder Workflow      | System `coder` | Workflow used for implementation jobs (system or a custom clone from `/workflows`) |
+| Tester Workflow     | System `tester` | Workflow used for test jobs |
 
 ---
 
@@ -338,11 +359,26 @@ OpenVelo has two levels of retry:
 
 The **agent timeout** (`agent_max_timeout`, default 30 minutes) is an inactivity watchdog — it resets on every log line from the agent. If no output is produced for the configured duration, the container is stopped, a checkpoint commit is made, and a retry is triggered.
 
+The **command timeout** (`agent_cmd_timeout`, default 1800 seconds) bounds the setup script and the build/test commands (`AGENT_CMD_TIMEOUT` in the agent container; the agent's own default is 300 seconds). A project whose build or test suite needs longer must raise it: a command that hits the bound is killed and reported as a failure, which sends the job back into the plan → implement → test loop.
+
 ---
 
 ## Authentication & Access Control
 
 OpenVelo includes an optional authentication and authorization system. Security can be toggled on or off via the **Settings** page. When disabled, all requests run as a system admin user.
+
+Orchestrator authentication is mandatory even while user security is disabled.
+The UI issues a fresh project-bound credential for each launch; it is sent through
+the worker environment, never a browser response or URL. Rebuild and restart the
+web-ui and orchestrator together when upgrading. Restarting web-ui invalidates
+launch credentials: stop orphaned workers with host process/container tooling and
+relaunch them through the UI. Do not configure a reusable static worker token.
+
+Saved repository tokens are write-only in project settings. Leave the field blank
+to preserve an existing token, or enter a replacement. Existing logs and Git
+metadata are not cleaned by the security update; review historic exposure and
+rotate affected credentials. Host/Docker administrators remain trusted, and
+already-open browser connections are not immediately revoked on group changes.
 
 ### Users
 
@@ -381,7 +417,6 @@ OpenVelo/
 │   │   ├── main.go            # Orchestrator entrypoint
 │   │   └── Dockerfile         # Linux orchestrator image
 │   ├── gbfs/                  # Git Backed File System — shared repository mounts
-│   ├── tester/                # Dedicated test runner component
 │   └── web-ui/                # React SPA + Express backend
 │       ├── src/
 │       │   ├── api/           # Express REST API routes
@@ -407,7 +442,9 @@ All scripts are run from the repository root.
 
 | Script           | Description                                      |
 | ---------------- | ------------------------------------------------ |
-| `npm run dev`    | Start the web-ui dev server (Vite + Express, port 5173) |
+| `npm run dev`    | Start the web-ui dev server (Vite + Express, port 5173) on all interfaces; builds `agent2` first |
+| `npm run build:agent2` | Build `components/agent2/bin/agent2` (host Go ≥ 1.24, else the `golang:1.24-bookworm` docker image) |
+| `npm run build:orchestrator` | Build `components/orchestrator/openvelo-orchestrator` (host Go ≥ 1.25, else the `golang:1.25-bookworm` docker image; `--force` to rebuild unconditionally — `npm run dev` always does) |
 | `npm run build`  | Build the orchestrator and web-ui for production |
 | `npm run production` | Start the web-ui in production mode          |
 | `npm test`       | Run the web-ui test suite                        |
@@ -458,7 +495,11 @@ The web-ui is a React SPA (Vite + Tailwind CSS + Radix UI) backed by an Express 
 
 ### Tester
 
-A dedicated test runner component that operates on the shared `openvelo` Docker network. It coordinates and executes test pipelines reliably alongside the orchestrator and agent containers.
+Test jobs run in the same agent2 image as coding jobs, using the project's **tester workflow**. The workflow is chosen in Project Settings → Execution, and the system `tester` workflow is the default. The container provides an X desktop and an accessibility controller (MCP) for GUI testing, plus Playwright for web flows. See [docs/components/tester.md](docs/components/tester.md).
+
+### Workflows
+
+The coding and testing pipelines are declarative **workflows** (YAML graphs of steps and routes). agent2's step engine runs them. The system workflows `coder` and `tester` ship in `components/web-ui/workflows/` and are re-seeded read-only on every web-ui start. Admins can clone, edit, import and export custom workflows in the web-ui at `/workflows`. Each project picks its coder and tester workflow in Project Settings → Execution.
 
 **Test Generation & Self-Healing Flow:**
 - During the planning phase, you can choose to automatically generate **test jobs** alongside your implementation jobs.

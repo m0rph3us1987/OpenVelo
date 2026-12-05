@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strconv"
+	"strings"
 	"time"
 
 	containerTypes "github.com/docker/docker/api/types/container"
@@ -22,6 +23,17 @@ type AgentSpawnResult struct {
 	Port        int    `json:"port"`
 	VncHostPort int    `json:"vncHostPort,omitempty"`
 }
+
+// workloadServicePorts are the in-container ports published to the host so
+// that containers the agent launches on the host daemon (Allow Docker access)
+// can reach the services they need:
+//
+//	8081 - the workload runtime bridge (execution-token authenticated)
+//	5432 - the workload-reachable PostgreSQL endpoint
+//
+// Each port is published on a free host port; the mapping is handed to the
+// agent container as OPENVELO_AGENT_PUBLISHED_PORT_<internal port>.
+var workloadServicePorts = []int{8081, 5432}
 
 func (m *Manager) CreateVolumeIfNotExists(ctx context.Context, volumeName string) error {
 	if m.useDockerCli {
@@ -64,7 +76,10 @@ func (m *Manager) SpawnAgent(ctx context.Context, jobID int64, kind string, imag
 	// the port the tester was told to bind via TESTER_PORT.
 	agentInternalPort := 3001
 	portEnvVar := "AGENT_PORT"
-	if kind == "tester" {
+	// isTester is true for agent2 containers running a tester workflow:
+	// they bind TESTER_PORT, expose VNC, and use the tester project layout.
+	isTester := kind == "tester"
+	if isTester {
 		agentInternalPort = agentHostPort
 		portEnvVar = "TESTER_PORT"
 	}
@@ -75,10 +90,29 @@ func (m *Manager) SpawnAgent(ctx context.Context, jobID int64, kind string, imag
 	// therefore a same-number pass-through, which keeps the published
 	// URL predictable ("vnc://localhost:<hostPort>").
 	var vncHostPort int
-	if kind == "tester" {
+	if isTester {
 		vncHostPort, err = m.FindFreePort()
 		if err != nil {
 			return nil, fmt.Errorf("failed to find free VNC port: %w", err)
+		}
+	}
+	// Workload service ports. A project whose workloads run as containers on
+	// the host daemon (Allow Docker access) reaches the control plane through
+	// the host gateway, so the services the workloads need must be published
+	// from the agent container. The convention is a fixed set of in-container
+	// ports; the orchestrator picks a free host port for each and tells the
+	// agent container the mapping through OPENVELO_AGENT_PUBLISHED_PORT_<port>.
+	// Without Docker access there are no host-side workloads, so nothing is
+	// published.
+	type publishedPort struct{ internal, host int }
+	var servicePorts []publishedPort
+	if cfg.AllowDocker {
+		for _, internal := range workloadServicePorts {
+			host, err := m.FindFreePort()
+			if err != nil {
+				return nil, fmt.Errorf("failed to find free host port for service port %d: %w", internal, err)
+			}
+			servicePorts = append(servicePorts, publishedPort{internal: internal, host: host})
 		}
 	}
 	containerName := fmt.Sprintf("openvelo-%s-%d-%d", kind, jobID, time.Now().UnixMilli())
@@ -130,10 +164,11 @@ func (m *Manager) SpawnAgent(ctx context.Context, jobID int64, kind string, imag
 		binds = append(binds, fmt.Sprintf("%s:%s:rw", toDockerPath(kiloConfigSource), kiloConfigTarget))
 	}
 
-	// Skip the host /SKILLS bind for the tester: its image already bakes the
-	// tester's own skills into /SKILLS (see components/tester/Dockerfile).
-	// Mounting the shared data/SKILLS here would overwrite them.
-	if kind != "tester" && cfg.SkillsHostPath != "" {
+	// Skip the host /SKILLS bind for tester containers: the agent2 image
+	// bakes the tester's own skills into /SKILLS (see
+	// components/agent2/Dockerfile). Mounting the shared data/SKILLS here
+	// would overwrite them.
+	if !isTester && cfg.SkillsHostPath != "" {
 		skillsTarget := containerPath("/SKILLS", "C:/SKILLS")
 		binds = append(binds, fmt.Sprintf("%s:%s:rw", toDockerPath(cfg.SkillsHostPath), skillsTarget))
 	}
@@ -162,15 +197,28 @@ func (m *Manager) SpawnAgent(ctx context.Context, jobID int64, kind string, imag
 
 	networkMode := m.ResolveNetworkMode(ctx)
 
+	env := agentEnv(kind, portEnvVar, agentInternalPort, jobID, vncHostPort, cfg.AgentMaxRetries, cfg.AgentMaxTimeout, cfg.AgentCmdTimeout, cfg.LLMPhases)
+	// Tell the agent container on which host ports its workload service ports
+	// are published, so the workloads it launches can address them through
+	// the host gateway.
+	for _, sp := range servicePorts {
+		env = append(env, fmt.Sprintf("OPENVELO_AGENT_PUBLISHED_PORT_%d=%d", sp.internal, sp.host))
+	}
+
+	// Optional host Docker access (per-project "Allow Docker access").
+	dockerBinds, dockerEnv, labels := dockerAccessProvisioning(cfg.AllowDocker, isWindowsContainer, containerName)
+	binds = append(binds, dockerBinds...)
+	env = append(env, dockerEnv...)
+	if len(dockerBinds) > 0 {
+		fmt.Printf("[docker] Host Docker socket mounted into %s\n", containerName)
+	}
+
 	fmt.Printf("[docker] Creating agent container: image=%s, networkMode=%s, name=%s\n", image, networkMode, containerName)
 
 	if m.useDockerCli {
 		args := []string{"run", "-d", "--name", containerName}
-		args = append(args, "-e", fmt.Sprintf("%s=%d", portEnvVar, agentInternalPort))
-		args = append(args, "-e", fmt.Sprintf("JOB_ID=%d", jobID))
-		args = append(args, "-e", fmt.Sprintf("JOB_KIND=%s", kind))
-		args = append(args, "-e", fmt.Sprintf("AGENT_MAX_RETRIES=%d", cfg.AgentMaxRetries))
-		args = append(args, "-e", fmt.Sprintf("AGENT_MAX_TIMEOUT=%d", cfg.AgentMaxTimeout))
+		envArgs, secretEnv := dockerCliEnvArgs(env)
+		args = append(args, envArgs...)
 		args = append(args, "-p", fmt.Sprintf("%d:%d", agentHostPort, agentInternalPort))
 		if !isWindowsContainer {
 			// FUSE provisioning for `gbfs mount` inside the spawned
@@ -179,23 +227,34 @@ func (m *Manager) SpawnAgent(ctx context.Context, jobID int64, kind string, imag
 			args = append(args, "--cap-add", "SYS_ADMIN")
 			args = append(args, "--security-opt", "apparmor:unconfined")
 		}
-		if kind == "tester" && vncHostPort > 0 {
+		if isTester && vncHostPort > 0 {
 			// Pin the container-side VNC port to the host port we just
 			// picked so x11vnc binds on it (and `nc -z localhost`
 			// probes from inside the container — used by tests — keep
 			// working without a separate mapping).
-			args = append(args, "-e", fmt.Sprintf("PORT_VNC=%d", vncHostPort))
 			args = append(args, "-p", fmt.Sprintf("%d:%d", vncHostPort, vncHostPort))
+		}
+		for _, sp := range servicePorts {
+			args = append(args, "-p", fmt.Sprintf("%d:%d", sp.host, sp.internal))
 		}
 		for _, b := range binds {
 			args = append(args, "-v", b)
+		}
+		for k, v := range labels {
+			args = append(args, "--label", k+"="+v)
 		}
 		if networkMode != "" {
 			args = append(args, "--network", networkMode)
 		}
 		args = append(args, image)
 
+		fmt.Printf("[docker] docker %s\n", strings.Join(redactEnvArgs(args), " "))
 		cmd := exec.Command("docker", args...)
+		if len(secretEnv) > 0 {
+			// Secrets are passed by name only (`-e NAME`) so they never
+			// appear in argv / `ps`; docker reads the value from its env.
+			cmd.Env = append(os.Environ(), secretEnv...)
+		}
 		out, err := cmd.Output()
 		if err != nil {
 			return nil, fmt.Errorf("docker CLI run agent failed: %w", err)
@@ -216,22 +275,16 @@ func (m *Manager) SpawnAgent(ctx context.Context, jobID int64, kind string, imag
 
 	portProtocol := nat.Port(fmt.Sprintf("%d/tcp", agentInternalPort))
 	containerCfg := &containerTypes.Config{
-		Image: image,
-		Env: []string{
-			fmt.Sprintf("%s=%d", portEnvVar, agentInternalPort),
-			fmt.Sprintf("JOB_ID=%d", jobID),
-			fmt.Sprintf("JOB_KIND=%s", kind),
-			fmt.Sprintf("AGENT_MAX_RETRIES=%d", cfg.AgentMaxRetries),
-			fmt.Sprintf("AGENT_MAX_TIMEOUT=%d", cfg.AgentMaxTimeout),
-		},
+		Image:  image,
+		Env:    env,
+		Labels: labels,
 		ExposedPorts: nat.PortSet{
 			portProtocol: struct{}{},
 		},
 	}
 	vncProtocol := nat.Port("")
-	if kind == "tester" && vncHostPort > 0 {
+	if isTester && vncHostPort > 0 {
 		vncProtocol = nat.Port(fmt.Sprintf("%d/tcp", vncHostPort))
-		containerCfg.Env = append(containerCfg.Env, fmt.Sprintf("PORT_VNC=%d", vncHostPort))
 		containerCfg.ExposedPorts[vncProtocol] = struct{}{}
 	}
 
@@ -247,6 +300,15 @@ func (m *Manager) SpawnAgent(ctx context.Context, jobID int64, kind string, imag
 	if vncProtocol != "" {
 		hostCfg.PortBindings[vncProtocol] = []nat.PortBinding{
 			{HostPort: strconv.Itoa(vncHostPort)},
+		}
+	}
+	// Publish the workload service ports so containers the agent launches on
+	// the host daemon can reach them through the host gateway.
+	for _, sp := range servicePorts {
+		proto := nat.Port(fmt.Sprintf("%d/tcp", sp.internal))
+		containerCfg.ExposedPorts[proto] = struct{}{}
+		hostCfg.PortBindings[proto] = []nat.PortBinding{
+			{HostPort: strconv.Itoa(sp.host)},
 		}
 	}
 
@@ -296,6 +358,7 @@ func (m *Manager) SpawnAgent(ctx context.Context, jobID int64, kind string, imag
 }
 
 func (m *Manager) StopAgent(ctx context.Context, containerID string) error {
+	m.CleanupAgentDocker(containerID)
 	if m.useDockerCli {
 		cmd := exec.Command("docker", "stop", "-t", "2", containerID)
 		return cmd.Run()
@@ -309,6 +372,10 @@ func (m *Manager) StopAgent(ctx context.Context, containerID string) error {
 }
 
 func (m *Manager) RemoveAgent(ctx context.Context, containerID string) error {
+	m.CleanupAgentDocker(containerID)
+	// Free the host resources the job left behind (unused volumes, dangling
+	// images, old build cache). Rate limited inside.
+	m.PruneHostResources(ctx)
 	if m.useDockerCli {
 		cmd := exec.Command("docker", "rm", "-f", containerID)
 		return cmd.Run()
@@ -357,4 +424,106 @@ func fuseProvisioning(isWindowsContainer bool) (devices []containerTypes.DeviceM
 	capAdd = []string{"SYS_ADMIN"}
 	securityOpt = []string{"apparmor:unconfined"}
 	return devices, capAdd, securityOpt
+}
+
+// agentEnv builds the container environment (KEY=VALUE) shared by the
+// docker CLI and dockerode spawn paths. Per-phase LLM endpoint vars
+// (AGENT_LLM_<PHASE>_*) are only emitted for agent/tester jobs and only
+// for non-empty values. Values of *_API_KEY are secrets.
+func agentEnv(kind, portEnvVar string, internalPort int, jobID int64, vncPort int, agentMaxRetries, agentMaxTimeout, agentCmdTimeout int, phases map[string]config.LLMEndpoint) []string {
+	env := []string{
+		fmt.Sprintf("%s=%d", portEnvVar, internalPort),
+		fmt.Sprintf("JOB_ID=%d", jobID),
+		fmt.Sprintf("JOB_KIND=%s", kind),
+		fmt.Sprintf("AGENT_MAX_RETRIES=%d", agentMaxRetries),
+		fmt.Sprintf("AGENT_MAX_TIMEOUT=%d", agentMaxTimeout),
+	}
+	// Bound for setup.sh / build / test commands. 0 = the agent's own
+	// default (300s) applies.
+	if agentCmdTimeout > 0 {
+		env = append(env, fmt.Sprintf("AGENT_CMD_TIMEOUT=%d", agentCmdTimeout))
+	}
+	if kind == "tester" && vncPort > 0 {
+		env = append(env, fmt.Sprintf("PORT_VNC=%d", vncPort))
+	}
+	// Per-phase LLM endpoints are forwarded to agent2 for both coder
+	// (kind=agent) and tester workflows; agent2 reads the same
+	// AGENT_LLM_<PHASE>_* env vars regardless of workflow.
+	if kind != "agent" && kind != "tester" {
+		return env
+	}
+	for _, phase := range config.LLMPhaseNames {
+		ep, ok := phases[phase]
+		if !ok {
+			continue
+		}
+		prefix := "AGENT_LLM_" + strings.ToUpper(phase) + "_"
+		for _, kv := range [][2]string{
+			{"MODEL", ep.Model},
+			{"PROVIDER", ep.Provider},
+			{"KIND", ep.Kind},
+			{"DIALECT", ep.Dialect},
+			{"BASE_URL", ep.BaseURL},
+			{"API_VERSION", ep.APIVersion},
+			{"AUTH", ep.Auth},
+			{"API_KEY", ep.APIKey},
+			{"API_KEY_NAME", ep.APIKeyName},
+			{"ENTRA_TENANT_ID", ep.EntraTenantID},
+			{"ENTRA_CLIENT_ID", ep.EntraClientID},
+			{"ENTRA_CLIENT_SECRET", ep.EntraClientSecret},
+			{"ENTRA_SCOPE", ep.EntraScope},
+			{"REASONING_EFFORT", ep.ReasoningEffort},
+		} {
+			if kv[1] == "" {
+				continue
+			}
+			env = append(env, prefix+kv[0]+"="+kv[1])
+		}
+		if ep.ContextTokens > 0 {
+			env = append(env, fmt.Sprintf("%sCONTEXT_TOKENS=%d", prefix, ep.ContextTokens))
+		}
+		if ep.MaxOutputTokens > 0 {
+			env = append(env, fmt.Sprintf("%sMAX_OUTPUT_TOKENS=%d", prefix, ep.MaxOutputTokens))
+		}
+	}
+	return env
+}
+
+// isSecretEnvName reports whether an env var holds a secret value.
+func isSecretEnvName(name string) bool {
+	return strings.HasSuffix(name, "_API_KEY") || strings.HasSuffix(name, "_CLIENT_SECRET")
+}
+
+// dockerCliEnvArgs converts KEY=VALUE pairs into `docker run` -e flags.
+// Secret vars are emitted as `-e NAME` (value inherited from the docker
+// CLI process env) and returned in secretEnv so the caller can put them
+// in cmd.Env, keeping secret values out of argv.
+func dockerCliEnvArgs(env []string) (args []string, secretEnv []string) {
+	for _, kv := range env {
+		name, _, _ := strings.Cut(kv, "=")
+		if isSecretEnvName(name) {
+			args = append(args, "-e", name)
+			secretEnv = append(secretEnv, kv)
+			continue
+		}
+		args = append(args, "-e", kv)
+	}
+	return args, secretEnv
+}
+
+// redactEnvArgs returns a copy of docker CLI args with the value of any
+// secret `-e NAME=VALUE` flag replaced by ***, safe for logging.
+func redactEnvArgs(args []string) []string {
+	out := make([]string, len(args))
+	copy(out, args)
+	for i := 1; i < len(out); i++ {
+		if out[i-1] != "-e" && out[i-1] != "--env" {
+			continue
+		}
+		name, _, hasValue := strings.Cut(out[i], "=")
+		if hasValue && isSecretEnvName(name) {
+			out[i] = name + "=***"
+		}
+	}
+	return out
 }

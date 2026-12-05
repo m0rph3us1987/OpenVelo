@@ -1,17 +1,15 @@
 import { Router, Request, Response } from 'express';
-import fs from 'fs';
-import path from 'path';
+import { chatStorage, ChatStorageError } from '@/lib/chat-storage';
+import { chatUpload } from '../middleware/chat-upload';
 import {
   createChatSession,
   getChatSessionsByProject,
-  getChatSession,
+
   insertChatMessage,
   getChatMessages,
   deleteChatMessage,
   getMessageOptions,
-  getChatDir,
-  getChatMessage,
-  isUserAuthorizedForProject,
+
   updateChatSession,
   deleteRequirementSectionsByChatId,
   deleteRequirementOutlinesByChatId,
@@ -20,8 +18,8 @@ import {
 } from '@/lib/db';
 import { transitionTo, runWorkflow, cancelWorkflow } from '@/lib/workflow';
 import { cleanupCancelledPlanArtifacts } from '@/lib/workflow/artifacts';
-import { requireProjectAccess } from '../middleware/auth';
-import { serveRegistry } from '@/lib/opencode-serve-registry';
+import { requireProjectContext, requireChatAccess, requireMessageAccess } from '../middleware/auth';
+import { serveRegistry } from '@/lib/agent2-session-registry';
 import { wsManager } from '@/lib/websocket-manager';
 import { stageWsManager } from '@/lib/stage-ws-manager';
 import type { ChatMode } from '@/lib/types';
@@ -34,8 +32,8 @@ interface ChatCreateBody {
   project_id: number;
 }
 
-chatsRouter.get('/', requireProjectAccess, async (req, res) => {
-  const projectId = req.query.projectId;
+chatsRouter.get('/', requireProjectContext({ source: 'query', key: 'projectId' }), async (req, res) => {
+  const projectId = res.locals.project.id;
   if (!projectId) {
     res.status(400).json({ error: 'projectId is required' });
     return;
@@ -44,9 +42,10 @@ chatsRouter.get('/', requireProjectAccess, async (req, res) => {
   res.json(chats);
 });
 
-chatsRouter.post('/chatCreate', requireProjectAccess, async (req, res) => {
+chatsRouter.post('/chatCreate', requireProjectContext({ source: 'body', key: 'project_id' }), async (req, res) => {
   console.log(`[${new Date().toISOString()}] POST /api/chatCreate - body:`, JSON.stringify(req.body));
-  const { mode, name, project_id } = req.body as ChatCreateBody;
+  const { mode, name } = req.body as ChatCreateBody;
+  const project_id = res.locals.project.id;
   if (!mode || !name || !project_id) {
     res.status(400).json({ error: 'mode, name, and project_id are required' });
     return;
@@ -68,7 +67,7 @@ interface ChatMessageBody {
   message: string;
 }
 
-chatsRouter.post('/chatMessage', requireProjectAccess, async (req, res) => {
+chatsRouter.post('/chatMessage', requireChatAccess({ source: 'body', key: 'chat_id' }), async (req, res) => {
   console.log(`[${new Date().toISOString()}] POST /api/chatMessage - body:`, JSON.stringify(req.body));
   const { chat_id, project_id, stage, role, message } = req.body as ChatMessageBody;
   if (!chat_id || !project_id || !stage || !role || !message) {
@@ -79,18 +78,18 @@ chatsRouter.post('/chatMessage', requireProjectAccess, async (req, res) => {
     res.status(400).json({ error: 'role must be user or system' });
     return;
   }
-  const chat = getChatSession(chat_id);
+  const chat = res.locals.chat;
   if (!chat) {
     res.status(404).json({ error: 'Chat session not found' });
     return;
   }
-  const chatMessage = insertChatMessage({ chat_id, project_id, stage, role, message });
+  const chatMessage = insertChatMessage({ chat_id: chat.id, project_id: chat.project_id, stage, role, message });
   console.log(`[${new Date().toISOString()}] chatMessage - created message id=${chatMessage.id} for chat ${chat_id}`);
   res.status(201).json(chatMessage);
 });
 
-chatsRouter.get('/chatMessages', requireProjectAccess, async (req, res) => {
-  const chatId = req.query.chatId;
+chatsRouter.get('/chatMessages', requireChatAccess({ source: 'query', key: 'chatId' }), async (req, res) => {
+  const chatId = res.locals.chat.id;
   if (!chatId) {
     res.status(400).json({ error: 'chatId is required' });
     return;
@@ -103,7 +102,7 @@ chatsRouter.get('/chatMessages', requireProjectAccess, async (req, res) => {
   res.json(messagesWithOptions);
 });
 
-chatsRouter.delete('/chatMessage', async (req, res) => {
+chatsRouter.delete('/chatMessage', requireMessageAccess, async (req, res) => {
   console.log(`[${new Date().toISOString()}] DELETE /api/chatMessage - body:`, JSON.stringify(req.body));
   const { id } = req.body as { id?: number };
   if (!id) {
@@ -111,27 +110,19 @@ chatsRouter.delete('/chatMessage', async (req, res) => {
     return;
   }
 
-  if (req.user?.role !== 'admin') {
-    const msg = getChatMessage(id);
-    if (msg && !isUserAuthorizedForProject(req.user!.id, msg.project_id)) {
-      res.status(403).json({ error: 'Forbidden' });
-      return;
-    }
-  }
-
-  deleteChatMessage(id);
+  deleteChatMessage(res.locals.message.id);
   console.log(`[${new Date().toISOString()}] chatMessage - deleted message id=${id}`);
   res.json({ success: true });
 });
 
-chatsRouter.post('/collectNext', requireProjectAccess, async (req, res) => {
+chatsRouter.post('/collectNext', requireChatAccess({ source: 'body', key: 'chatId' }), async (req, res) => {
   console.log(`[${new Date().toISOString()}] POST /api/collectNext - body:`, JSON.stringify(req.body));
   const { chatId } = req.body as { chatId?: number };
   if (!chatId) {
     res.status(400).json({ error: 'chatId is required' });
     return;
   }
-  const chat = getChatSession(Number(chatId));
+  const chat = res.locals.chat;
   if (!chat) {
     res.status(404).json({ error: 'Chat session not found' });
     return;
@@ -141,13 +132,13 @@ chatsRouter.post('/collectNext', requireProjectAccess, async (req, res) => {
   res.json({ success: true });
 });
 
-chatsRouter.post('/startDomainPlanning', requireProjectAccess, async (req, res) => {
+chatsRouter.post('/startDomainPlanning', requireChatAccess({ source: 'body', key: 'chatId' }), async (req, res) => {
   const { chatId } = req.body as { chatId?: number };
   if (!chatId) {
     res.status(400).json({ error: 'chatId is required' });
     return;
   }
-  const chat = getChatSession(Number(chatId));
+  const chat = res.locals.chat;
   if (!chat) {
     res.status(404).json({ error: 'Chat session not found' });
     return;
@@ -156,13 +147,13 @@ chatsRouter.post('/startDomainPlanning', requireProjectAccess, async (req, res) 
   res.json({ success: true });
 });
 
-chatsRouter.post('/generateRequirement', requireProjectAccess, async (req, res) => {
+chatsRouter.post('/generateRequirement', requireChatAccess({ source: 'body', key: 'chatId' }), async (req, res) => {
   const { chatId } = req.body as { chatId?: number };
   if (!chatId) {
     res.status(400).json({ error: 'chatId is required' });
     return;
   }
-  const chat = getChatSession(Number(chatId));
+  const chat = res.locals.chat;
   if (!chat) {
     res.status(404).json({ error: 'Chat not found' });
     return;
@@ -171,31 +162,21 @@ chatsRouter.post('/generateRequirement', requireProjectAccess, async (req, res) 
   res.json({ success: true });
 });
 
-chatsRouter.post('/:chatId/requirement/regenerate', requireProjectAccess, async (req, res) => {
+chatsRouter.post('/:chatId/requirement/regenerate', requireChatAccess({ source: 'params', key: 'chatId' }), async (req, res) => {
   const { chatId } = req.params;
-  const chat = getChatSession(Number(chatId));
+  const chat = res.locals.chat;
   if (!chat) {
     res.status(404).json({ error: 'Chat not found' });
     return;
   }
 
-  const chatDir = getChatDir(Number(chatId), chat.project_id);
-  const requirementPath = path.join(chatDir, 'REQUIREMENT.md');
-  if (fs.existsSync(requirementPath)) {
-    try {
-      fs.unlinkSync(requirementPath);
-    } catch (err) {
-      console.error('Failed to delete REQUIREMENT.md:', err);
-    }
-  }
-
-  const planDir = path.join(chatDir, 'plan');
-  if (fs.existsSync(planDir)) {
-    try {
-      fs.rmSync(planDir, { recursive: true, force: true });
-    } catch (err) {
-      console.error('Failed to delete planDir:', err);
-    }
+  try {
+    const storage = chatStorage(chat.id, chat.project_id);
+    storage.removeDirectory('plan');
+    storage.delete('REQUIREMENT.md');
+  } catch (err) {
+    res.status(err instanceof ChatStorageError ? 400 : 500).json({ error: 'Failed to clean chat artifacts' });
+    return;
   }
 
   deleteRequirementSectionsByChatId(Number(chatId));
@@ -208,9 +189,9 @@ chatsRouter.post('/:chatId/requirement/regenerate', requireProjectAccess, async 
   res.json({ success: true });
 });
 
-chatsRouter.post('/:chatId/requirement/retry', requireProjectAccess, (req, res) => {
+chatsRouter.post('/:chatId/requirement/retry', requireChatAccess({ source: 'params', key: 'chatId' }), (req, res) => {
   const { chatId } = req.params;
-  const chat = getChatSession(Number(chatId));
+  const chat = res.locals.chat;
   if (!chat) {
     res.status(404).json({ error: 'Chat not found' });
     return;
@@ -222,9 +203,9 @@ chatsRouter.post('/:chatId/requirement/retry', requireProjectAccess, (req, res) 
   res.json({ success: true });
 });
 
-chatsRouter.post('/:chatId/verify/retry', requireProjectAccess, (req, res) => {
+chatsRouter.post('/:chatId/verify/retry', requireChatAccess({ source: 'params', key: 'chatId' }), (req, res) => {
   const { chatId } = req.params;
-  const chat = getChatSession(Number(chatId));
+  const chat = res.locals.chat;
   if (!chat) {
     res.status(404).json({ error: 'Chat session not found' });
     return;
@@ -236,9 +217,9 @@ chatsRouter.post('/:chatId/verify/retry', requireProjectAccess, (req, res) => {
   res.json({ success: true });
 });
 
-chatsRouter.post('/:chatId/domain/retry', requireProjectAccess, (req, res) => {
+chatsRouter.post('/:chatId/domain/retry', requireChatAccess({ source: 'params', key: 'chatId' }), (req, res) => {
   const { chatId } = req.params;
-  const chat = getChatSession(Number(chatId));
+  const chat = res.locals.chat;
   if (!chat) {
     res.status(404).json({ error: 'Chat session not found' });
     return;
@@ -250,9 +231,9 @@ chatsRouter.post('/:chatId/domain/retry', requireProjectAccess, (req, res) => {
   res.json({ success: true });
 });
 
-chatsRouter.post('/:chatId/final_assessment/retry', requireProjectAccess, (req, res) => {
+chatsRouter.post('/:chatId/final_assessment/retry', requireChatAccess({ source: 'params', key: 'chatId' }), (req, res) => {
   const { chatId } = req.params;
-  const chat = getChatSession(Number(chatId));
+  const chat = res.locals.chat;
   if (!chat) {
     res.status(404).json({ error: 'Chat session not found' });
     return;
@@ -264,13 +245,13 @@ chatsRouter.post('/:chatId/final_assessment/retry', requireProjectAccess, (req, 
   res.json({ success: true });
 });
 
-chatsRouter.post('/continueFinalAssessment', requireProjectAccess, async (req, res) => {
+chatsRouter.post('/continueFinalAssessment', requireChatAccess({ source: 'body', key: 'chatId' }), async (req, res) => {
   const { chatId } = req.body as { chatId?: number };
   if (!chatId) {
     res.status(400).json({ error: 'chatId is required' });
     return;
   }
-  const chat = getChatSession(Number(chatId));
+  const chat = res.locals.chat;
   if (!chat) {
     res.status(404).json({ error: 'Chat session not found' });
     return;
@@ -279,13 +260,13 @@ chatsRouter.post('/continueFinalAssessment', requireProjectAccess, async (req, r
   res.json({ success: true });
 });
 
-chatsRouter.post('/generatePlan', requireProjectAccess, async (req, res) => {
+chatsRouter.post('/generatePlan', requireChatAccess({ source: 'body', key: 'chatId' }), async (req, res) => {
   const { chatId } = req.body as { chatId?: number };
   if (!chatId) {
     res.status(400).json({ error: 'chatId is required' });
     return;
   }
-  const chat = getChatSession(Number(chatId));
+  const chat = res.locals.chat;
   if (!chat) {
     res.status(404).json({ error: 'Chat session not found' });
     return;
@@ -294,56 +275,54 @@ chatsRouter.post('/generatePlan', requireProjectAccess, async (req, res) => {
   res.json({ success: true });
 });
 
-chatsRouter.get('/requirementFile', requireProjectAccess, async (req, res) => {
+chatsRouter.get('/requirementFile', requireChatAccess({ source: 'query', key: 'chatId' }), async (req, res) => {
   const chatId = req.query.chatId;
   if (!chatId) {
     res.status(400).json({ error: 'chatId is required' });
     return;
   }
-  const chat = getChatSession(Number(chatId));
+  const chat = res.locals.chat;
   if (!chat) {
     res.status(404).json({ error: 'Chat not found' });
     return;
   }
-  const chatDir = getChatDir(Number(chatId), chat.project_id);
-  const requirementPath = path.join(chatDir, 'REQUIREMENT.md');
-  if (!fs.existsSync(requirementPath)) {
-    res.status(404).json({ error: 'Requirement file not found' });
-    return;
+  try {
+    const content = chatStorage(chat.id, chat.project_id).read('REQUIREMENT.md');
+    if (content === undefined) {
+      res.status(404).json({ error: 'Requirement file not found' });
+      return;
+    }
+    res.type('text/markdown').send(content);
+  } catch (err) {
+    res.status(err instanceof ChatStorageError ? 400 : 500).json({ error: 'Failed to read requirement' });
   }
-  const content = fs.readFileSync(requirementPath, 'utf-8');
-  res.type('text/markdown').send(content);
 });
 
-chatsRouter.post('/saveRequirement', requireProjectAccess, async (req, res) => {
+chatsRouter.post('/saveRequirement', requireChatAccess({ source: 'body', key: 'chatId' }), async (req, res) => {
   const { chatId, content } = req.body as { chatId?: number; content?: string };
   if (!chatId) {
     res.status(400).json({ error: 'chatId is required' });
     return;
   }
-  if (content === undefined) {
-    res.status(400).json({ error: 'content is required' });
+  if (typeof content !== 'string') {
+    res.status(400).json({ error: 'content must be a string' });
     return;
   }
-  const chat = getChatSession(Number(chatId));
+  const chat = res.locals.chat;
   if (!chat) {
     res.status(404).json({ error: 'Chat session not found' });
     return;
   }
-  const chatDir = getChatDir(Number(chatId), chat.project_id);
-  const requirementPath = path.join(chatDir, 'REQUIREMENT.md');
-  fs.writeFileSync(requirementPath, content, 'utf-8');
-  res.json({ success: true });
+  try {
+    chatStorage(chat.id, chat.project_id).write('REQUIREMENT.md', content);
+    res.json({ success: true });
+  } catch (err) {
+    res.status(err instanceof ChatStorageError ? 400 : 500).json({ error: 'Failed to save requirement' });
+  }
 });
 
-chatsRouter.post('/:chatId/upload-requirement', requireProjectAccess, async (req: Request, res: Response) => {
-  const upload = req.app.get('upload') as ReturnType<typeof import('multer')['default']>;
-  if (!upload) {
-    res.status(500).json({ error: 'Upload middleware not configured' });
-    return;
-  }
-
-  upload.single('requirement')(req, res, async (err) => {
+chatsRouter.post('/:chatId/upload-requirement', requireChatAccess({ source: 'params', key: 'chatId' }), async (req: Request, res: Response) => {
+  chatUpload.single('requirement')(req, res, async (err) => {
     if (err) {
       console.error(`[upload] upload-requirement error: ${err.message}`);
       const multerErr = err as Error & { code?: string };
@@ -359,11 +338,17 @@ chatsRouter.post('/:chatId/upload-requirement', requireProjectAccess, async (req
         res.status(400).json({ error: 'No file uploaded' });
         return;
       }
-      res.status(500).json({ error: 'Upload failed' });
+      res.status(400).json({ error: 'Upload failed' });
       return;
     }
 
-    const chatId = Number(req.params.chatId);
+    // Multipart fields arrive after the path guard; reject conflicting parents too.
+    requireChatAccess({ source: 'params', key: 'chatId' })(req, res, (accessError?: unknown) => {
+    if (accessError) {
+      res.status(500).json({ error: 'Failed to authorize chat' });
+      return;
+    }
+    const chatId = res.locals.chat.id;
     const file = req.file;
 
     if (!file) {
@@ -376,7 +361,7 @@ chatsRouter.post('/:chatId/upload-requirement', requireProjectAccess, async (req
       return;
     }
 
-    const chat = getChatSession(chatId);
+    const chat = res.locals.chat;
     if (!chat) {
       res.status(404).json({ error: 'Chat session not found' });
       return;
@@ -392,27 +377,18 @@ chatsRouter.post('/:chatId/upload-requirement', requireProjectAccess, async (req
       return;
     }
 
-    const chatDir = getChatDir(chatId, chat.project_id);
-
-    if (!fs.existsSync(chatDir)) {
-      res.status(404).json({ error: 'Chat directory not found' });
-      return;
-    }
-
-    const destPath = path.join(chatDir, 'REQUIREMENT.md');
     const nextStage = 'requirement';
     const nextSubStage = 'requirement';
-    const tmpPath = destPath + '.tmp';
 
     try {
-      fs.writeFileSync(tmpPath, file.buffer);
-      fs.renameSync(tmpPath, destPath);
-    } catch (saveErr) {
-      console.error(`[upload] upload-requirement - failed to save file: ${saveErr}`);
-      if (fs.existsSync(tmpPath)) {
-        try { fs.unlinkSync(tmpPath); } catch { /* ignore cleanup error */ }
+      const storage = chatStorage(chat.id, chat.project_id);
+      if (!storage.directory()) {
+        res.status(404).json({ error: 'Chat directory not found' });
+        return;
       }
-      res.status(500).json({ error: 'Failed to save file' });
+      storage.write('REQUIREMENT.md', file.buffer);
+    } catch (saveErr) {
+      res.status(saveErr instanceof ChatStorageError ? 400 : 500).json({ error: 'Failed to save file' });
       return;
     }
 
@@ -420,16 +396,17 @@ chatsRouter.post('/:chatId/upload-requirement', requireProjectAccess, async (req
       transitionTo(chatId, nextStage, nextSubStage);
     } catch (transitionErr) {
       console.error(`[upload] upload-requirement - transitionTo failed: ${transitionErr}`);
-      try { fs.unlinkSync(destPath); } catch { /* ignore cleanup error */ }
+      // The atomic replacement succeeded; do not delete user data on a DB error.
       res.status(500).json({ error: 'Failed to update chat session' });
       return;
     }
 
     res.status(200).json({ success: true });
+    });
   });
 });
 
-chatsRouter.get('/:chatId/requirement/outlines', requireProjectAccess, (req, res) => {
+chatsRouter.get('/:chatId/requirement/outlines', requireChatAccess({ source: 'params', key: 'chatId' }), (req, res) => {
   const { chatId } = req.params;
   try {
     const outlines = getRequirementOutlines(Number(chatId));
@@ -439,9 +416,9 @@ chatsRouter.get('/:chatId/requirement/outlines', requireProjectAccess, (req, res
   }
 });
 
-chatsRouter.post('/:chatId/stop', requireProjectAccess, async (req, res) => {
+chatsRouter.post('/:chatId/stop', requireChatAccess({ source: 'params', key: 'chatId' }), async (req, res) => {
   const chatId = Number(req.params.chatId);
-  const chat = getChatSession(chatId);
+  const chat = res.locals.chat;
   if (!chat) {
     res.status(404).json({ error: 'Chat not found' });
     return;
@@ -451,7 +428,7 @@ chatsRouter.post('/:chatId/stop', requireProjectAccess, async (req, res) => {
   //    before we tear down the underlying serve process.
   const cancelResult = await cancelWorkflow(chatId);
 
-  // 2. Try to abort active opencode sessions gracefully so the upstream
+  // 2. Try to abort active agent sessions gracefully so the upstream
   //    agent can break out cleanly rather than just letting the socket die.
   const activeStages = ['plan-discovery', 'plan-generation', 'plan-test'];
   for (const stage of activeStages) {
@@ -461,13 +438,12 @@ chatsRouter.post('/:chatId/stop', requireProjectAccess, async (req, res) => {
     }
   }
 
-  // 3. Tear down the kilo serve process.
+  // 3. Tear down the agent2 session server process.
   serveRegistry.shutdown(chatId);
 
   // 4. Clean up partial artifacts written by the cancelled run so the next
   //    /resume starts from a known state.
-  const chatDir = getChatDir(chatId, chat.project_id);
-  cleanupCancelledPlanArtifacts(chatId, chatDir, chat.stage);
+  cleanupCancelledPlanArtifacts(chatId, chat.project_id, chat.stage);
 
   // 5. Flip running flag and broadcast the cancelled state.
   const updated = updateChatSession(chatId, { running: 0 });
@@ -500,9 +476,9 @@ chatsRouter.post('/:chatId/stop', requireProjectAccess, async (req, res) => {
   res.json({ success: true, cancelled: cancelResult.cancelled });
 });
 
-chatsRouter.post('/:chatId/resume', requireProjectAccess, (req, res) => {
+chatsRouter.post('/:chatId/resume', requireChatAccess({ source: 'params', key: 'chatId' }), (req, res) => {
   const chatId = Number(req.params.chatId);
-  const chat = getChatSession(chatId);
+  const chat = res.locals.chat;
   if (!chat) {
     res.status(404).json({ error: 'Chat not found' });
     return;

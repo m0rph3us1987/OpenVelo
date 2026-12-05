@@ -25,10 +25,10 @@ const gitHelpersSrc = resolve(repoRoot, 'components', 'git-helpers', 'src');
 const componentToDir = {
     'web-ui': resolve(repoRoot, 'components', 'web-ui'),
     agent: resolve(repoRoot, 'components', 'agent'),
-    tester: resolve(repoRoot, 'components', 'tester'),
+    agent2: resolve(repoRoot, 'components', 'agent2'),
 };
 
-const gitHelpersConsumers = new Set(['agent', 'tester']);
+const gitHelpersConsumers = new Set(['agent']);
 
 const requested = process.argv.slice(2);
 if (requested.length === 0) {

@@ -1,0 +1,316 @@
+{
+  "version": 1,
+  "description": "Registry of the agent2 workflow schema (generated from internal/workflow; do not edit by hand).",
+  "name_pattern": "^[a-z][a-z0-9_-]{0,63}$",
+  "id_pattern": "^[a-z][a-z0-9_-]{0,63}$",
+  "end": "end",
+  "extension_prefix": "x-",
+  "kinds": [
+    {
+      "name": "coder",
+      "description": "implements a story in a repository and pushes it as a pull request",
+      "outcome": "",
+      "required_builtins": [
+        "push"
+      ]
+    },
+    {
+      "name": "tester",
+      "description": "runs a test plan against the staged application and reports a verdict",
+      "outcome": "tester",
+      "required_builtins": [
+        "tester.plan",
+        "tester.entries",
+        "tester.verdict"
+      ]
+    }
+  ],
+  "step_types": [
+    "builtin",
+    "coordinator",
+    "agent",
+    "run"
+  ],
+  "phases": [
+    "blueprint",
+    "execution",
+    "review",
+    "documentation"
+  ],
+  "default_phase": "execution",
+  "tools": [
+    "full",
+    "read_only"
+  ],
+  "default_tools": "full",
+  "progress": [
+    "",
+    "first",
+    "once",
+    "none"
+  ],
+  "local": [
+    "",
+    "skip",
+    "only"
+  ],
+  "actions": [
+    "remove"
+  ],
+  "builtins": [
+    {
+      "name": "workdir",
+      "kinds": [
+        "coder",
+        "tester"
+      ],
+      "roles": [],
+      "description": "local run (no repository): creates an empty git working directory"
+    },
+    {
+      "name": "setup",
+      "kinds": [
+        "coder",
+        "tester"
+      ],
+      "roles": [
+        "setup"
+      ],
+      "description": "clones the repository, checks out the staging branch and runs the baseline build/test; a setup agent diagnoses a failing baseline"
+    },
+    {
+      "name": "build_test",
+      "kinds": [
+        "coder"
+      ],
+      "roles": [
+        "testprep"
+      ],
+      "description": "brings the checkout to the staged state with the test-prep agent, then runs the build and test commands; failed with the output tail as the detail"
+    },
+    {
+      "name": "commit_docs",
+      "kinds": [
+        "coder"
+      ],
+      "roles": [],
+      "description": "commits docs/ in a separate commit"
+    },
+    {
+      "name": "push",
+      "kinds": [
+        "coder"
+      ],
+      "roles": [],
+      "description": "commits the remaining changes and pushes the job branch (pull request)"
+    },
+    {
+      "name": "tester.wipe",
+      "kinds": [
+        "tester"
+      ],
+      "roles": [],
+      "description": "removes the previous run's verdict files (verdicts dir, final verdict)"
+    },
+    {
+      "name": "tester.plan",
+      "kinds": [
+        "tester"
+      ],
+      "roles": [
+        "planner"
+      ],
+      "description": "the test plan agent splits the test plan into entries (stage planning)"
+    },
+    {
+      "name": "tester.entries",
+      "kinds": [
+        "tester"
+      ],
+      "roles": [
+        "tester"
+      ],
+      "description": "runs one fresh tester agent per entry (3 attempts each; entries passed in a previous run are skipped) (stage testing)"
+    },
+    {
+      "name": "tester.verdict",
+      "kinds": [
+        "tester"
+      ],
+      "roles": [
+        "verdict"
+      ],
+      "description": "the verdict agent aggregates the entry verdicts into the final verdict"
+    }
+  ],
+  "conditions": [
+    {
+      "name": "blocked",
+      "artifact": false,
+      "arg": false,
+      "description": "the coordinator completed the stage with outcome blocked"
+    },
+    {
+      "name": "failed",
+      "artifact": false,
+      "arg": false,
+      "description": "the step failed (build_test, run, agent require)"
+    },
+    {
+      "name": "fresh",
+      "artifact": true,
+      "arg": false,
+      "description": "the artifact was (re)written during the step and is not empty"
+    },
+    {
+      "name": "exists",
+      "artifact": true,
+      "arg": false,
+      "description": "the artifact exists"
+    },
+    {
+      "name": "json",
+      "artifact": true,
+      "arg": false,
+      "description": "the artifact is valid JSON (a missing file is not)"
+    },
+    {
+      "name": "contains",
+      "artifact": true,
+      "arg": true,
+      "description": "the artifact contains the text"
+    },
+    {
+      "name": "review_failed",
+      "artifact": true,
+      "arg": false,
+      "description": "the artifact is a review verdict with \"verdict\": \"fail\" (detail: the failure for the next round)"
+    }
+  ],
+  "negation": "!",
+  "outcomes": [
+    {
+      "name": "tester",
+      "kinds": [
+        "tester"
+      ],
+      "description": "reports verdict, summary and passed_tests (also when the run fails)"
+    }
+  ],
+  "placeholders": [
+    "STORY_TITLE",
+    "STORY_CONTENT",
+    "REPO_PATH",
+    "SKILLS_PATH",
+    "DATA_PATH",
+    "PLAN_PATH",
+    "NOTES_PATH",
+    "REVIEW_PATH",
+    "DOCS_PATH",
+    "BUILD_CMD",
+    "TEST_CMD",
+    "STAGING_BRANCH",
+    "CHECKPOINT_BRANCH",
+    "TEST_PLAN",
+    "VERDICTS_DIR",
+    "VERDICT_PATH",
+    "PASSED_TESTS"
+  ],
+  "builtin_placeholders": {
+    "setup": [
+      "BUILD_OUTPUT",
+      "REPO_IS_EMPTY",
+      "SETUP_SH_PATH",
+      "TEST_OUTPUT"
+    ],
+    "tester.entries": [
+      "ENTRY_CONTENT",
+      "ENTRY_INDEX",
+      "ENTRY_TOTAL"
+    ],
+    "tester.verdict": [
+      "ENTRIES_EXECUTED",
+      "ENTRIES_TOTAL",
+      "PLAN_STATE"
+    ]
+  },
+  "route_placeholders": [
+    "SUMMARY",
+    "DETAIL",
+    "FAILURE",
+    "ATTEMPT",
+    "MAX"
+  ],
+  "require_placeholders": [
+    "ARTIFACT",
+    "DETAIL"
+  ],
+  "fields": {
+    "agent": [
+      "role",
+      "task",
+      "require",
+      "retries"
+    ],
+    "artifact": [
+      "path",
+      "label"
+    ],
+    "coordinator": [
+      "roles",
+      "goal",
+      "artifacts",
+      "pass_failure",
+      "require"
+    ],
+    "role": [
+      "phase",
+      "prompt_text",
+      "note",
+      "intro",
+      "tools",
+      "write",
+      "mcp_deny",
+      "serial_tools",
+      "max_steps"
+    ],
+    "route": [
+      "if",
+      "failure",
+      "log",
+      "next"
+    ],
+    "rule": [
+      "if",
+      "error"
+    ],
+    "step": [
+      "id",
+      "builtin",
+      "coordinator",
+      "agent",
+      "run",
+      "attempt",
+      "progress",
+      "local",
+      "before",
+      "routes",
+      "next"
+    ],
+    "workflow": [
+      "name",
+      "kind",
+      "description",
+      "outcome",
+      "roles",
+      "artifacts",
+      "exhausted",
+      "steps"
+    ],
+    "write_rule": [
+      "file",
+      "under",
+      "stages"
+    ]
+  }
+}

@@ -15,7 +15,6 @@ interface JobListProps {
   projectId: number;
   maxRetries: number;
   dockerImage?: string;
-  dockerImageTester?: string;
   liveStatus: 'running' | 'stopped';
   maxParallelJobs: number;
   hasRunningJobs: boolean;
@@ -37,7 +36,6 @@ interface ColumnProps {
   onEdit?: (job: Job) => void;
   maxRetries: number;
   dockerImage?: string;
-  dockerImageTester?: string;
   isPendingColumn?: boolean;
   onAddJob?: () => void;
   onOpenDetails: (jobId: number) => void;
@@ -56,7 +54,6 @@ function Column({
   onEdit,
   maxRetries,
   dockerImage,
-  dockerImageTester,
   isPendingColumn,
   onAddJob,
   onOpenDetails,
@@ -156,7 +153,7 @@ function Column({
                   key={job.id}
                   job={job}
                   maxRetries={maxRetries}
-                  dockerImage={job.type === 'test' ? dockerImageTester : dockerImage}
+                  dockerImage={dockerImage}
                   selected={selectedIds.has(job.id)}
                   onSelectedChange={(s) => onToggleSelect(job.id, s)}
                   onEdit={onEdit ? () => onEdit(job) : undefined}
@@ -173,7 +170,7 @@ function Column({
   );
 }
 
-export function JobList({ jobs, projectId, maxRetries, dockerImage, dockerImageTester, liveStatus, maxParallelJobs, hasRunningJobs, onJobCreated, onStatusChange, onMaxParallelChange }: JobListProps) {
+export function JobList({ jobs, projectId, maxRetries, dockerImage, liveStatus, maxParallelJobs, hasRunningJobs, onJobCreated, onStatusChange, onMaxParallelChange }: JobListProps) {
   const { showToast } = useToast();
   const [selectedIds, setSelectedIds] = React.useState<Set<number>>(new Set());
   const [, setIsChanging] = React.useState(false);
@@ -489,7 +486,6 @@ export function JobList({ jobs, projectId, maxRetries, dockerImage, dockerImageT
             onEdit={(job) => setEditJob(job)}
             maxRetries={maxRetries}
             dockerImage={dockerImage}
-            dockerImageTester={dockerImageTester}
             isPendingColumn
             onAddJob={() => setAddJobOpen(true)}
             onOpenDetails={setActiveJobId}
@@ -506,7 +502,6 @@ export function JobList({ jobs, projectId, maxRetries, dockerImage, dockerImageT
             onDeselectAll={() => setSelectedIds((prev) => { const next = new Set(prev); runningColumnJobs.forEach((j) => next.delete(j.id)); return next; })}
             maxRetries={maxRetries}
             dockerImage={dockerImage}
-            dockerImageTester={dockerImageTester}
             onOpenDetails={setActiveJobId}
             acceptsDrop={false}
           />
@@ -521,7 +516,6 @@ export function JobList({ jobs, projectId, maxRetries, dockerImage, dockerImageT
             onDelete={(ids) => openDeleteDialog(ids)}
             maxRetries={maxRetries}
             dockerImage={dockerImage}
-            dockerImageTester={dockerImageTester}
             onOpenDetails={setActiveJobId}
             acceptsDrop={true}
             onDropJob={(ids) => updateJobStatus(ids, 'COMPLETED')}
@@ -562,7 +556,7 @@ export function JobList({ jobs, projectId, maxRetries, dockerImage, dockerImageT
       {activeJob && (
         <JobDetailModal
           job={activeJob}
-          dockerImage={activeJob.type === 'test' ? dockerImageTester : dockerImage}
+          dockerImage={dockerImage}
           maxRetries={maxRetries}
           onClose={() => setActiveJobId(null)}
           onEdit={activeJob.status === 'PENDING' ? () => setEditJob(activeJob) : undefined}

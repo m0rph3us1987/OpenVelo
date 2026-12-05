@@ -20,7 +20,7 @@ import {
 } from '@/lib/project-validation';
 import { useToast } from '@/context/ToastContext';
 import type { ProjectFormData, Project } from '@/lib/types';
-import type { Model } from '@/lib/db';
+import type { ModelRef } from '@/lib/llm-endpoints';
 
 const SECTION_TABS = [
   { id: 'general', title: 'General' },
@@ -45,7 +45,7 @@ export function MobileCreateProjectDialog({ open, onOpenChange, onCreated }: Mob
   const [validationSteps, setValidationSteps] = React.useState<ValidationStep[]>(
     INITIAL_VALIDATION_STEPS.map((s) => ({ ...s, status: 'pending' as const }))
   );
-  const [models, setModels] = React.useState<Model[]>([]);
+  const [models, setModels] = React.useState<ModelRef[]>([]);
   const [form, setForm] = React.useState<ProjectFormData>(MOBILE_DEFAULTS);
 
   React.useEffect(() => {
@@ -68,7 +68,7 @@ export function MobileCreateProjectDialog({ open, onOpenChange, onCreated }: Mob
       .catch(() => {});
     fetch('/api/models')
       .then((r) => r.json())
-      .then((data: Model[]) => setModels(data))
+      .then((data: ModelRef[]) => setModels(data))
       .catch(() => {});
   }, [open]);
 

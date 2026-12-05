@@ -1,7 +1,8 @@
 import Docker from 'dockerode';
 import * as fs from 'fs';
 import * as path from 'path';
-import { execSync, spawnSync } from 'child_process';
+import { execFileSync, spawnSync } from 'child_process';
+import { validContainerId } from './orch-messages';
 
 // ── Dockerode client (used on Linux or when DOCKER_HOST is set) ──────────────
 
@@ -90,15 +91,16 @@ function resolveCliNetworkMode(): string | null {
   if (process.env.OPENVELO_CONTAINER_MODE !== 'true') return null;
   // Prefer the explicit `openvelo` network.
   try {
-    const ls = execSync('docker network ls --format={{.Name}}', { encoding: 'utf-8', timeout: 10000 });
+    const ls = execFileSync('docker', ['network', 'ls', '--format={{.Name}}'], { encoding: 'utf-8', timeout: 10000 });
     if (ls.split(/\r?\n/).includes(OPENVELO_NETWORK)) {
       console.log(`[docker-manager] Using shared network: ${OPENVELO_NETWORK}`);
       return OPENVELO_NETWORK;
     }
   } catch { /* ignore */ }
   try {
-    const hostname = (process.env.COMPUTERNAME || execSync('hostname', { encoding: 'utf-8' }).trim()).toLowerCase();
-    const inspectJson = execSync(`docker inspect ${hostname}`, { encoding: 'utf-8', timeout: 10000 });
+    const hostname = (process.env.COMPUTERNAME || execFileSync('hostname', [], { encoding: 'utf-8' }).trim()).toLowerCase();
+    if (!validContainerId(hostname)) return null;
+    const inspectJson = execFileSync('docker', ['inspect', hostname], { encoding: 'utf-8', timeout: 10000 });
     const info = JSON.parse(inspectJson);
     const networks = info[0]?.NetworkSettings?.Networks;
     if (networks) {
@@ -117,9 +119,10 @@ function resolveHostDataPath(): string | null {
   if (!useDockerCli) return null;
   try {
     // Ask Docker for our own container's mounts — find the one targeting the data dir
-    const hostname = (process.env.COMPUTERNAME || execSync('hostname', { encoding: 'utf-8' }).trim()).toLowerCase();
+    const hostname = (process.env.COMPUTERNAME || execFileSync('hostname', [], { encoding: 'utf-8' }).trim()).toLowerCase();
+    if (!validContainerId(hostname)) return null;
     console.log(`[docker-manager] Self-inspecting container: ${hostname}`);
-    const inspectJson = execSync(`docker inspect ${hostname}`, { encoding: 'utf-8', timeout: 10000 });
+    const inspectJson = execFileSync('docker', ['inspect', hostname], { encoding: 'utf-8', timeout: 10000 });
     const info = JSON.parse(inspectJson);
     const mounts: Array<{ Source: string; Destination: string }> = info[0]?.Mounts ?? [];
     // Find the mount whose Destination matches our data path (e.g. C:\openvelo\data or /openvelo/data)
@@ -183,10 +186,6 @@ export const dockerManager = {
     if (tempDataHostPath) {
       binds.push(`${toDockerPath(tempDataHostPath)}:/openvelo/temp_data`);
     }
-    // Kilo credentials from host — read/write (allows containers to access and store auth)
-    const homeDir = process.env.OPENVELO_HOST_HOME || process.env.HOME || (process.platform === 'win32' ? 'C:\\Users\\Administrator' : '/root');
-    binds.push(`${homeDir}/.local/share/kilo/auth.json:/root/.local/share/kilo/auth.json:rw`);
-    binds.push(`${homeDir}/.config/kilo:/root/.config/kilo:rw`);
 
     const envList = Object.entries(env).map(([k, v]) => `${k}=${v}`);
     if (process.env.DOCKER_HOST) {
@@ -230,9 +229,10 @@ export const dockerManager = {
       containerConfig.HostConfig.NetworkMode = networkMode;
     }
 
+    let container: Docker.Container | undefined;
     try {
       console.log('[docker-manager] Calling docker.createContainer()...');
-      const container = await docker.createContainer(containerConfig);
+      container = await docker.createContainer(containerConfig);
       console.log('[docker-manager] Container created successfully, id:', container.id);
 
       console.log('[docker-manager] Calling container.start()...');
@@ -241,24 +241,46 @@ export const dockerManager = {
 
       return { containerId: container.id };
     } catch (err) {
-      console.error('[docker-manager] Error creating/starting container:', err);
-      console.error('[docker-manager] Docker error details:', {
-        message: (err as Error).message,
-        stack: (err as Error).stack,
-      });
-      throw err;
+      if (container) { try { await container.remove({ force: true }); } catch { /* best effort */ } }
+      // Docker errors may embed the create request, including environment secrets.
+      console.error('[docker-manager] Orchestrator container creation/start failed');
+      throw new Error('Orchestrator container creation/start failed');
     }
   },
 
   async stopOrchestratorContainer(containerId: string): Promise<void> {
+    if (!validContainerId(containerId)) throw new Error('Invalid container identifier');
     if (useDockerCli) {
-      try { execSync(`docker stop ${containerId}`, { stdio: 'ignore', timeout: 30000 }); } catch { /* already stopped */ }
+      try { execFileSync('docker', ['stop', containerId], { stdio: 'ignore', timeout: 30000 }); } catch { /* already stopped */ }
       return;
     }
     const docker = createDockerClient();
     try {
       await docker.getContainer(containerId).stop();
     } catch { /* already stopped */ }
+  },
+
+  /**
+   * Removes the persistent per-project volume (`project-<id>`).
+   *
+   * The volume holds the toolchain caches of every job of the project. It
+   * survives every job and nothing else prunes it, so it grows until the
+   * host filesystem is full — which also takes down the web-ui, whose
+   * database lives on that same filesystem. Called when a project is
+   * deleted; a missing volume is not an error.
+   */
+  async removeProjectVolume(projectId: number): Promise<void> {
+    const name = `project-${projectId}`;
+    try {
+      if (useDockerCli) {
+        execFileSync('docker', ['volume', 'rm', '-f', name], { stdio: 'ignore', timeout: 60000 });
+        return;
+      }
+      const docker = createDockerClient();
+      await docker.getVolume(name).remove({ force: true });
+    } catch (err) {
+      console.warn(`[docker-manager] could not remove volume ${name}: ${err}`);
+    }
   },
 };
 
@@ -290,17 +312,6 @@ function spawnViaCli(
     args.push('-v', `${hostPath}:${tempDataTarget}`);
   }
 
-  // Kilo credentials from host — read/write (allows containers to access and store auth)
-  if (process.platform === 'win32') {
-    const userProfile = process.env.USERPROFILE || 'C:\\Users\\Administrator';
-    args.push('-v', `${userProfile}\\.local\\share\\kilo\\auth.json:C:\\Users\\ContainerAdministrator\\.local\\share\\kilo\\auth.json:rw`);
-    args.push('-v', `${userProfile}\\.config\\kilo:C:\\Users\\ContainerAdministrator\\.config\\kilo:rw`);
-  } else {
-    const homeDir = process.env.HOME || '/root';
-    args.push('-v', `${homeDir}/.local/share/kilo/auth.json:/root/.local/share/kilo/auth.json:rw`);
-    args.push('-v', `${homeDir}/.config/kilo:/root/.config/kilo:rw`);
-  }
-
   // Override the in-container temp data path for the orchestrator
   env.OPENVELO_TEMP_DATA_PATH = tempDataTarget;
   // Pass the resolved absolute host path so the orchestrator can use it for agent bind mounts
@@ -313,16 +324,19 @@ function spawnViaCli(
     args.push('--network', networkMode);
   }
 
-  for (const [k, v] of Object.entries(env)) {
-    args.push('-e', `${k}=${v}`);
+  for (const k of Object.keys(env)) {
+    if (!/^[A-Z_][A-Z0-9_]*$/.test(k)) throw new Error('Invalid environment key');
+    args.push('-e', k);
   }
 
   args.push(image);
 
-  const cmdStr = `docker ${args.join(' ')}`;
-  console.log(`[docker-manager] CLI spawn: ${cmdStr}`);
-  const child = spawnSync('docker', args, { encoding: 'utf-8', timeout: 60000 });
-  if (child.error) throw child.error;
-  const output = child.stdout.trim();
+  console.log(`[docker-manager] CLI spawn for project ${projectId}`);
+  const child = spawnSync('docker', args, { encoding: 'utf-8', timeout: 60000, env: { ...process.env, ...env } });
+  const output = child.stdout?.trim();
+  if (child.error || child.status !== 0 || !output || !/^[a-f0-9]{12,64}$/.test(output)) {
+    try { execFileSync('docker', ['rm', '-f', containerName], { stdio: 'ignore', timeout: 30000 }); } catch { /* best effort */ }
+    throw new Error('Orchestrator Docker launch failed');
+  }
   return { containerId: output };
 }

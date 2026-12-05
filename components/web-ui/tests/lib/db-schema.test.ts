@@ -40,6 +40,14 @@ describe('db.ts schema migrations', () => {
     assert.strictEqual(col.dflt_value, "''", 'documentation_model should default to empty string');
   });
 
+  it('adds agent_cmd_timeout column with correct type and default', () => {
+    const info = db.prepare("PRAGMA table_info(projects)").all() as { name: string; notnull: number; dflt_value: string | null }[];
+    const col = info.find(c => c.name === 'agent_cmd_timeout');
+    assert.ok(col, 'agent_cmd_timeout column should exist');
+    assert.strictEqual(col.notnull, 1, 'agent_cmd_timeout should be NOT NULL');
+    assert.strictEqual(col.dflt_value, '1800', 'agent_cmd_timeout should default to 1800');
+  });
+
   it('initDb() is idempotent (running twice does not error)', () => {
     assert.doesNotThrow(() => {
       initDb();
@@ -70,6 +78,7 @@ describe('db.ts schema migrations', () => {
       staging_branch: 'staging',
       poll_interval: 60000,
       agent_max_timeout: 300,
+      agent_cmd_timeout: 1800,
       max_parallel_jobs: 1,
       max_retries: 3,
       agent_max_retries: 3,

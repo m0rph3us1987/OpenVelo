@@ -8,6 +8,7 @@ import { ProjectLayout } from '@/components/layout/ProjectLayout';
 import { ProjectPage } from '@/pages/ProjectPage';
 import { PlanPage } from '@/pages/PlanPage';
 import { VncViewerPage } from '@/pages/VncViewerPage';
+import { WorkflowsPage } from '@/pages/WorkflowsPage';
 import { useIsMobile } from '@/hooks/useIsMobile';
 
 const MobileHome = React.lazy(() =>
@@ -122,6 +123,7 @@ function SecurityRouter() {
           path="/projects/:id/edit"
           element={isMobile ? <MobileProjectEdit /> : <Navigate to="/" replace />}
         />
+        <Route path="/workflows/:id?" element={<WorkflowsPage />} />
         <Route path="*" element={<Navigate to="/" replace />} />
       </Routes>
     </React.Suspense>

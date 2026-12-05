@@ -4,7 +4,7 @@ import express from 'express';
 import http from 'http';
 import Database from 'better-sqlite3';
 import { resetTestDb, closeDb } from '@/lib/db';
-import { serveRegistry } from '@/lib/opencode-serve-registry';
+import { serveRegistry } from '@/lib/agent2-session-registry';
 import type { User } from '@/lib/types';
 import { chatsRouter } from '@/api/routes/chats';
 

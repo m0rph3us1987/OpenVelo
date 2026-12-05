@@ -1,3 +1,5 @@
+import { redactDiagnostic, redactDiagnostics } from './diagnostic-redaction';
+
 type WsLike = {
     on(event: string, handler: (...args: unknown[]) => void): void;
     send(payload: string): void;
@@ -26,7 +28,7 @@ class StageWebSocketManager {
         });
 
         ws.on('error', (err: unknown) => {
-            console.error(`[StageWS] Error for key=${key}:`, (err as Error)?.message);
+            console.error(`[StageWS] Error for key=${key}:`, redactDiagnostic(String(err)));
             this.unregister(ws);
         });
     }
@@ -48,13 +50,13 @@ class StageWebSocketManager {
     broadcast(key: StageClientKey, message: Record<string, unknown>): void {
         const set = this.clients.get(key);
         if (!set || set.size === 0) return;
-        const payload = JSON.stringify(message);
+        const payload = JSON.stringify(redactDiagnostics(message));
         for (const ws of set) {
             if (ws.readyState === 1) {
                 try {
                     ws.send(payload);
                 } catch (err) {
-                    console.error(`[StageWS] send() failed for key=${key}:`, (err as Error)?.message);
+                    console.error(`[StageWS] send() failed for key=${key}:`, redactDiagnostic(String(err)));
                     this.unregister(ws);
                 }
             }
@@ -63,7 +65,7 @@ class StageWebSocketManager {
 
     broadcastToStage(chatId: string | number, stage: string, event: Record<string, unknown>): void {
         const key = StageWebSocketManager.stageKey(chatId, stage);
-        console.log(`[StageWS] broadcasting to stage ${chatId}/${stage}:`, JSON.stringify(event));
+        console.log(`[StageWS] broadcasting to stage ${chatId}/${stage}:`, JSON.stringify(redactDiagnostics(event)));
         this.broadcast(key, event);
     }
 

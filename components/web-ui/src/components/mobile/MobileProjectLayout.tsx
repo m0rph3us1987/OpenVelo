@@ -84,7 +84,7 @@ export function MobileProjectLayout() {
     </>
   );
 
-  if (liveProject.password_hash) {
+  if (liveProject.has_password) {
     return <PasswordGate projectId={liveProject.id}>{content}</PasswordGate>;
   }
   return content;

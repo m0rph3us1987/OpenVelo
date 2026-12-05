@@ -8,6 +8,7 @@ import (
 	"os/signal"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -36,8 +37,12 @@ func main() {
 	}
 
 	projectID, err := strconv.ParseInt(projectIDStr, 10, 64)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "Error: Invalid project ID '%s': %v\n", projectIDStr, err)
+	if err != nil || projectID <= 0 || projectID > 9007199254740991 || strconv.FormatInt(projectID, 10) != projectIDStr {
+		fmt.Fprintln(os.Stderr, "Error: Invalid project ID.")
+		os.Exit(1)
+	}
+	if len(config.Instance.WorkerToken) != 64 || strings.Trim(config.Instance.WorkerToken, "0123456789abcdef") != "" {
+		fmt.Fprintln(os.Stderr, "Error: OPENVELO_WORKER_TOKEN from a web-ui launch is required.")
 		os.Exit(1)
 	}
 
@@ -46,7 +51,7 @@ func main() {
 	fmt.Println("Starting OpenVelo Orchestrator...")
 	fmt.Printf("Project ID: %d\n", projectID)
 
-	configured := false
+	var configured atomic.Bool
 	client := wsclient.GetClient()
 
 	client.OnMessage(func(rawData []byte) {
@@ -61,10 +66,17 @@ func main() {
 		switch msgType {
 		case "configure":
 			if rawCfg, ok := rawMap["config"].(map[string]interface{}); ok {
+				if rawCfg["id"] != float64(projectID) {
+					fmt.Println("[CONFIG] Rejected configuration for another project.")
+					return
+				}
 				fmt.Println("[CONFIG] Received project configuration from web-ui.")
 				pCfg := wsclient.ParseProjectConfigFromMap(rawCfg)
-				config.Instance.ApplyProjectConfig(pCfg)
-				configured = true
+				if err := config.Instance.ApplyProjectConfig(pCfg); err != nil {
+					fmt.Println("[CONFIG] Rejected configuration for another project.")
+					return
+				}
+				configured.Store(true)
 				client.Send(map[string]interface{}{"type": "ready"})
 			} else {
 				fmt.Println("[CONFIG] Warning: configure message payload missing config map")
@@ -186,7 +198,7 @@ func main() {
 	defer ticker.Stop()
 
 	for range ticker.C {
-		if !configured {
+		if !configured.Load() {
 			continue
 		}
 		if workflow.DefaultEngine.IsPaused() || workflow.DefaultEngine.IsShuttingDown() {

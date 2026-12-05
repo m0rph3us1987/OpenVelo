@@ -153,21 +153,25 @@ export function ensureLocalExcludes(repoPath: string = CONFIG.REPO_PATH): void {
     const excludesPath = path.join(repoPath, '.git', 'info', 'excludes');
     const infoDir = path.dirname(excludesPath);
 
-    if (!fs.existsSync(infoDir)) {
-        fs.mkdirSync(infoDir, { recursive: true });
+    try {
+        if (!fs.existsSync(infoDir)) {
+            fs.mkdirSync(infoDir, { recursive: true });
+        }
+
+        const existing = fs.existsSync(excludesPath)
+            ? fs.readFileSync(excludesPath, 'utf-8')
+            : '';
+
+        const toAdd = DOTNET_EXCLUDES.filter(p => !existing.includes(p));
+        if (toAdd.length === 0) return;
+
+        const block = '\n# .NET build artifacts (auto-added by OpenVelo agent)\n'
+            + toAdd.join('\n') + '\n';
+        fs.appendFileSync(excludesPath, block, 'utf-8');
+        console.log(`Patched .git/info/excludes with: ${toAdd.join(', ')}`);
+    } catch (err: any) {
+        console.warn(`Could not patch .git/info/excludes (${err?.message || err}); skipping.`);
     }
-
-    const existing = fs.existsSync(excludesPath)
-        ? fs.readFileSync(excludesPath, 'utf-8')
-        : '';
-
-    const toAdd = DOTNET_EXCLUDES.filter(p => !existing.includes(p));
-    if (toAdd.length === 0) return;
-
-    const block = '\n# .NET build artifacts (auto-added by OpenVelo agent)\n'
-        + toAdd.join('\n') + '\n';
-    fs.appendFileSync(excludesPath, block, 'utf-8');
-    console.log(`Patched .git/info/excludes with: ${toAdd.join(', ')}`);
 }
 
 // ── Build / restore split ────────────────────────────────────────────────────

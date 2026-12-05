@@ -1,5 +1,4 @@
-import fs from 'fs';
-import path from 'path';
+import { chatStorage } from '@/lib/chat-storage';
 import { loggerService } from '@/lib/logger-service';
 
 /**
@@ -7,29 +6,15 @@ import { loggerService } from '@/lib/logger-service';
  * cancelled. Called from the /api/chats/:chatId/stop route so the chat's
  * on-disk state matches its UI status and a fresh /resume starts clean.
  */
-export function cleanupCancelledPlanArtifacts(chatId: number, chatDir: string, stage: string): void {
+export function cleanupCancelledPlanArtifacts(chatId: number, projectId: number, stage: string): void {
   try {
-    if (stage === 'plan') {
-      const planDir = path.join(chatDir, 'plan');
-      if (fs.existsSync(planDir)) {
-        for (const file of fs.readdirSync(planDir)) {
-          if (file.startsWith('job-') && file.endsWith('.json')) {
-            try {
-              fs.unlinkSync(path.join(planDir, file));
-            } catch { /* ignore */ }
-          }
-        }
-      }
-    } else if (stage === 'requirement') {
-      const sectionsDir = path.join(chatDir, 'requirement-sections');
-      if (fs.existsSync(sectionsDir)) {
-        for (const file of fs.readdirSync(sectionsDir)) {
-          if (file.startsWith('section-') && file.endsWith('.md')) {
-            try {
-              fs.unlinkSync(path.join(sectionsDir, file));
-            } catch { /* ignore */ }
-          }
-        }
+    const area = stage === 'plan' ? 'plan' : stage === 'requirement' ? 'requirement-sections' : undefined;
+    if (!area) return;
+    const storage = chatStorage(chatId, projectId);
+    for (const file of storage.list(area)) {
+      if (stage === 'plan' ? file.startsWith('job-') && file.endsWith('.json') :
+          file.startsWith('section-') && file.endsWith('.md')) {
+        storage.delete(file, area);
       }
     }
   } catch (err) {

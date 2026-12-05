@@ -4,7 +4,6 @@ import {
   getChatSession,
   getProject,
   getChatDir,
-  getProjectModels,
   insertPlanJob,
   updatePlanJobContent,
   getPlanJobs,
@@ -17,8 +16,8 @@ import {
   getChatMessages,
   getDb
 } from '@/lib/db';
-import { serveRegistry } from '@/lib/opencode-serve-registry';
-import { WorkflowAbortError } from '@/lib/opencode-serve-client';
+import { serveRegistry } from '@/lib/agent2-session-registry';
+import { WorkflowAbortError, type LlmTarget } from '@/lib/agent2-session-client';
 import { transitionTo, getWorkflowSignal } from './index';
 import { stageWsManager } from '@/lib/stage-ws-manager';
 import { loggerService } from '@/lib/logger-service';
@@ -53,8 +52,7 @@ async function parseJsonWithRetry<T>(
   sessionId: string,
   resultText: string,
   expectedKey: string,
-  modelKey: 'planning_model',
-  models: { planning_model: string },
+  target: LlmTarget,
   maxAttempts: number = 3,
   signal?: AbortSignal
 ): Promise<{ parsed: T | null; finalText: string }> {
@@ -80,7 +78,6 @@ async function parseJsonWithRetry<T>(
     return { parsed, finalText: resultText };
   }
 
-  const correctionModel = models[modelKey];
   for (let attempt = 1; attempt < maxAttempts; attempt++) {
     if (signal?.aborted) {
       throw new WorkflowAbortError('Aborted during JSON parse retry');
@@ -88,7 +85,7 @@ async function parseJsonWithRetry<T>(
     loggerService.appendVerbose(0, 'workflow:plan', `JSON parse failed, attempt ${attempt}/${maxAttempts}, requesting correction`);
     const correctionPrompt = `The JSON you returned was malformed or incomplete. Return ONLY valid JSON with no additional text. Previous response was:\n${resultText.substring(0, 2000)}\n\nReturn only the corrected JSON.`;
     try {
-      const corrected = await client.sendMessage(sessionId, correctionPrompt, correctionModel, false, signal);
+      const corrected = await client.sendMessage(sessionId, correctionPrompt, target, false, signal);
       const correctedText = corrected.parts.find((p: { type?: string }) => p.type === 'text')?.text?.trim() ?? '';
       const correctedParsed = extractJson(correctedText);
       if (correctedParsed) {
@@ -209,7 +206,7 @@ async function handleDiscovery(chatId: number, chatDir: string, repoDir: string,
     return;
   });
 
-  const models = getProjectModels(projectId);
+  const target: LlmTarget = { projectId, phase: 'planning' };
   const sessionId = await client.createSession();
   serveRegistry.setSession(chatId, 'plan-discovery', sessionId);
 
@@ -251,12 +248,12 @@ async function handleDiscovery(chatId: number, chatDir: string, repoDir: string,
   loggerService.appendVerbose(chatId, 'workflow:plan', `Sending job discovery prompt`);
 
   try {
-    const result = await client.sendMessage(sessionId, prompt, models.planning_model, false, signal);
+    const result = await client.sendMessage(sessionId, prompt, target, false, signal);
     const textPart = result.parts.find((p: { type?: string }) => p.type === 'text');
     const resultText = textPart?.text?.trim() ?? '';
 
     const { parsed } = await parseJsonWithRetry<DiscoveryManifest>(
-      client, sessionId, resultText, 'jobs', 'planning_model', models, 3, signal
+      client, sessionId, resultText, 'jobs', target, 3, signal
     );
 
     if (!parsed) {
@@ -396,7 +393,7 @@ async function handleGeneration(chatId: number, chatDir: string, repoDir: string
     return;
   });
 
-  const models = getProjectModels(projectId);
+  const target: LlmTarget = { projectId, phase: 'planning' };
 
   const repoContextPath = path.join(repoDir, 'REPOSITORY.md');
   let repoContext = '';
@@ -474,7 +471,7 @@ async function handleGeneration(chatId: number, chatDir: string, repoDir: string
       }, 1000);
 
       try {
-        await client.sendMessage(sessionId, jobPrompt, models.planning_model, true, signal);
+        await client.sendMessage(sessionId, jobPrompt, target, true, signal);
         
         clearInterval(interval);
         const finalLogs = await client.reconstructSessionLogs(sessionId);
@@ -573,7 +570,7 @@ async function handleTest(chatId: number, chatDir: string, repoDir: string, proj
     return;
   });
 
-  const models = getProjectModels(projectId);
+  const target: LlmTarget = { projectId, phase: 'planning' };
   const db = getDb();
 
   // 1. Delete existing test jobs to support idempotency/rerun
@@ -628,12 +625,12 @@ async function handleTest(chatId: number, chatDir: string, repoDir: string, proj
     let discoveredTests: { test_title: string; test_description: string; implements_job_index: number }[] = [];
 
     try {
-      const discoveryResult = await client.sendMessage(discoverySessionId, discoveryPrompt, models.planning_model, false, signal);
+      const discoveryResult = await client.sendMessage(discoverySessionId, discoveryPrompt, target, false, signal);
       const textPart = discoveryResult.parts.find((p: { type?: string }) => p.type === 'text');
       const resultText = textPart?.text?.trim() ?? '';
 
       const { parsed } = await parseJsonWithRetry<{ test_jobs: { test_title: string; test_description: string; implements_job_index: number }[] }>(
-        client, discoverySessionId, resultText, 'test_jobs', 'planning_model', models, 3, signal
+        client, discoverySessionId, resultText, 'test_jobs', target, 3, signal
       );
       if (parsed && Array.isArray(parsed.test_jobs)) {
         discoveredTests = parsed.test_jobs;
@@ -706,7 +703,7 @@ async function handleTest(chatId: number, chatDir: string, repoDir: string, proj
     }
 
     // Insert pending test jobs and get their IDs, and update impl job indices to final
-    const pendingTestJobs: { id: number, title: string, description: string, index: number }[] = [];
+    const pendingTestJobs: { id: number; title: string; description: string; index: number; implements_job_id?: number | null }[] = [];
     for (let i = 0; i < newJobSequence.length; i++) {
       const jobDef = newJobSequence[i];
       const newIndex = i + 1;
@@ -790,12 +787,12 @@ async function handleTest(chatId: number, chatDir: string, repoDir: string, proj
         let parsedTest: { test_plan_markdown: string } | null = null;
 
         try {
-          const result = await client.sendMessage(sessionId, prompt, models.planning_model, false, signal);
+          const result = await client.sendMessage(sessionId, prompt, target, false, signal);
           const textPart = result.parts.find((p: { type?: string }) => p.type === 'text');
           const resultText = textPart?.text?.trim() ?? '';
 
           const { parsed } = await parseJsonWithRetry<{ test_plan_markdown: string }>(
-            client, sessionId, resultText, 'test_plan_markdown', 'planning_model', models, 3, signal
+            client, sessionId, resultText, 'test_plan_markdown', target, 3, signal
           );
           parsedTest = parsed;
         } catch (err) {

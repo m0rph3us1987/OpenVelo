@@ -25,7 +25,7 @@ export function MobileJobDetailStack({
     >
       <JobDetailContent
         job={job}
-        dockerImage={job.type === 'test' ? project.docker_image_tester : project.docker_image}
+        dockerImage={project.docker_image}
         maxRetries={maxRetries}
         onClose={onBack}
         variant="stacked"

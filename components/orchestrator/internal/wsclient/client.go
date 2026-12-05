@@ -18,6 +18,8 @@ type Client struct {
 	mu                 sync.Mutex
 	ws                 *websocket.Conn
 	connectedProjectID int64
+	workerToken        string
+	webUIURL           string
 	handlers           []MessageHandler
 	sendChan           chan []byte
 	stopChan           chan struct{}
@@ -51,6 +53,7 @@ func (c *Client) OnMessage(handler MessageHandler) {
 func (c *Client) Send(msg interface{}) bool {
 	c.mu.Lock()
 	conn := c.ws
+	sendChan := c.sendChan
 	c.mu.Unlock()
 
 	if conn == nil {
@@ -62,7 +65,7 @@ func (c *Client) Send(msg interface{}) bool {
 	}
 
 	select {
-	case c.sendChan <- data:
+	case sendChan <- data:
 		return true
 	default:
 		fmt.Println("[WS] Warning: send channel full, dropping message")
@@ -71,6 +74,13 @@ func (c *Client) Send(msg interface{}) bool {
 }
 
 func (c *Client) GetNextJobs(count int) bool {
+	if count <= 0 {
+		return false
+	}
+	// Admission limits each request, not the project's overall concurrency.
+	if count > 100 {
+		count = 100
+	}
 	c.mu.Lock()
 	pid := c.connectedProjectID
 	c.mu.Unlock()
@@ -86,7 +96,19 @@ func (c *Client) GetNextJobs(count int) bool {
 
 func (c *Client) Connect(projectID int64) {
 	c.mu.Lock()
+	if c.connectedProjectID != 0 {
+		c.mu.Unlock()
+		return
+	}
+	cfg := config.Instance.GetSnapshot()
+	if projectID <= 0 || cfg.WorkerToken == "" {
+		c.mu.Unlock()
+		fmt.Println("[WS] Project identity and OPENVELO_WORKER_TOKEN are required.")
+		return
+	}
 	c.connectedProjectID = projectID
+	c.workerToken = cfg.WorkerToken
+	c.webUIURL = cfg.WebUIURL
 	c.mu.Unlock()
 	go c.connectLoop()
 }
@@ -101,38 +123,49 @@ func (c *Client) connectLoop() {
 
 		c.mu.Lock()
 		pid := c.connectedProjectID
-		cfg := config.Instance.GetSnapshot()
+		baseURL := c.webUIURL
+		token := c.workerToken
 		c.mu.Unlock()
 
-		url := fmt.Sprintf("%s/api/orchestrator/ws?projectId=%d", cfg.WebUIURL, pid)
-		fmt.Printf("[WS] Connecting to web-ui at %s...\n", url)
+		url := fmt.Sprintf("%s/api/orchestrator/ws?projectId=%d", baseURL, pid)
+		fmt.Printf("[WS] Connecting to web-ui for project %d...\n", pid)
 
 		dialer := websocket.Dialer{HandshakeTimeout: 10 * time.Second}
-		conn, _, err := dialer.Dial(url, http.Header{})
+		conn, response, err := dialer.Dial(url, http.Header{"Authorization": {"Bearer " + token}})
 		if err != nil {
+			if response != nil {
+				response.Body.Close()
+			}
 			c.reconnectAttempts++
 			delay := time.Duration(math.Min(float64(1000*math.Pow(2, float64(c.reconnectAttempts))), 30000)) * time.Millisecond
-			fmt.Printf("[WS] Connection error: %v. Reconnecting in %v (attempt %d)...\n", err, delay, c.reconnectAttempts)
+			fmt.Printf("[WS] Connection failed. Reconnecting in %v (attempt %d)...\n", delay, c.reconnectAttempts)
 			time.Sleep(delay)
 			continue
 		}
 
+		// Hello must precede all queued job messages on every replacement socket.
+		conn.SetWriteDeadline(time.Now().Add(10 * time.Second))
+		if err := conn.WriteJSON(map[string]interface{}{
+			"type":      "hello",
+			"projectId": pid,
+		}); err != nil {
+			conn.Close()
+			continue
+		}
+		sendChan := make(chan []byte, 256)
 		c.mu.Lock()
+		c.sendChan = sendChan
 		c.ws = conn
 		c.reconnectAttempts = 0
 		c.mu.Unlock()
-
 		fmt.Println("[WS] Connected to web-ui.")
-		c.Send(map[string]interface{}{
-			"type":      "hello",
-			"projectId": pid,
-		})
 
 		connDone := make(chan struct{})
-		go c.writeLoop(conn, connDone)
+		go c.writeLoop(conn, connDone, sendChan)
 		c.readLoop(conn)
 
 		close(connDone)
+		conn.Close()
 		c.mu.Lock()
 		c.ws = nil
 		c.mu.Unlock()
@@ -163,12 +196,12 @@ func (c *Client) readLoop(conn *websocket.Conn) {
 	}
 }
 
-func (c *Client) writeLoop(conn *websocket.Conn, connDone chan struct{}) {
+func (c *Client) writeLoop(conn *websocket.Conn, connDone chan struct{}, sendChan chan []byte) {
 	for {
 		select {
 		case <-connDone:
 			return
-		case data := <-c.sendChan:
+		case data := <-sendChan:
 			conn.SetWriteDeadline(time.Now().Add(10 * time.Second))
 			if err := conn.WriteMessage(websocket.TextMessage, data); err != nil {
 				return

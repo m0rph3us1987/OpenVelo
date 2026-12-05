@@ -10,7 +10,7 @@
 
 name: openvelo-web-ui
 
-# All OpenVelo components (web-ui, tester, dynamically-spawned
+# All OpenVelo components (web-ui, dynamically-spawned
 # orchestrator + agent containers) share a single user-defined
 # bridge network called `openvelo` so they can reach each other by
 # container name without going through the host.
@@ -25,11 +25,14 @@ services:
     build:
       context: ./components/web-ui
       dockerfile: Dockerfile
+      # agent2 (planning/verify session server) is compiled in a build stage.
+      additional_contexts:
+        agent2: ./components/agent2
     image: openvelo-webui:linux
     networks:
       - openvelo
     ports:
-      - "4500:3000"
+      - "${OPENVELO_PUBLISH_HOST:-0.0.0.0}:4500:3000"
     volumes:
       # Single data directory — auto-defaults to ./data next to the compose file.
       # Override via OPENVELO_DATA_DIR in .env (must be an absolute path on the host).
@@ -37,9 +40,6 @@ services:
       - ${OPENVELO_DATA_DIR:-./data}:/openvelo/data
       # Docker socket — allows web-ui to spawn orchestrator containers (DooD)
       - /var/run/docker.sock:/var/run/docker.sock
-      # Kilo credentials from host — read/write (allows containers to access and store auth)
-      - ${HOME}/.local/share/kilo/auth.json:/root/.local/share/kilo/auth.json:rw
-      - ${HOME}/.config/kilo:/root/.config/kilo:rw
     environment:
       - NODE_ENV=production
       - PORT=3000
@@ -74,9 +74,4 @@ services:
 # Orchestrator containers are spawned dynamically by the web-ui via dockerode.
 # They are NOT defined here — they appear and disappear as projects are started/stopped.
 # web-ui's docker-manager attaches them to the `openvelo` network so they can
-# reach the web-ui (and the tester, when one is running) by name.
-#
-# The tester component has its own docker-compose file at
-# components/tester/docker-compose.yml that also attaches to
-# the same `openvelo` network, so a tester started independently
-# joins the same flat topology.
+# reach the web-ui by name.

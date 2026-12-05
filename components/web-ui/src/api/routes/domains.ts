@@ -1,6 +1,6 @@
 import { Router } from 'express';
 import {
-  getChatSession,
+
   getDomainsByChatId,
   getDomainQuestionsByChatId,
   saveDomainAnswer,
@@ -8,12 +8,12 @@ import {
   insertChatMessage,
 } from '@/lib/db';
 import { transitionTo } from '@/lib/workflow';
-import { requireProjectAccess } from '../middleware/auth';
+import { requireChatAccess, requireDomainQuestionAccess } from '../middleware/auth';
 
 export const domainsRouter = Router();
 
-domainsRouter.get('/', requireProjectAccess, async (req, res) => {
-  const chatId = req.query.chatId;
+domainsRouter.get('/', requireChatAccess({ source: 'query', key: 'chatId' }), async (req, res) => {
+  const chatId = res.locals.chat.id;
   if (!chatId) {
     res.status(400).json({ error: 'chatId is required' });
     return;
@@ -24,7 +24,7 @@ domainsRouter.get('/', requireProjectAccess, async (req, res) => {
   res.json({ domains, questions, answers });
 });
 
-domainsRouter.post('/saveAnswer', requireProjectAccess, async (req, res) => {
+domainsRouter.post('/saveAnswer', requireDomainQuestionAccess, async (req, res) => {
   const { chatId, questionId, selectedOption, customAnswer } = req.body as {
     chatId?: number;
     questionId?: number;
@@ -36,22 +36,22 @@ domainsRouter.post('/saveAnswer', requireProjectAccess, async (req, res) => {
     return;
   }
   saveDomainAnswer({
-    chat_id: chatId,
-    question_id: questionId,
+    chat_id: res.locals.chat.id,
+    question_id: res.locals.question.id,
     selected_option: selectedOption ?? null,
     custom_answer: customAnswer ?? null,
   });
   res.json({ success: true });
 });
 
-domainsRouter.post('/startFinalAssessment', requireProjectAccess, async (req, res) => {
+domainsRouter.post('/startFinalAssessment', requireChatAccess({ source: 'body', key: 'chatId' }), async (req, res) => {
   const { chatId } = req.body as { chatId?: number };
   if (!chatId) {
     res.status(400).json({ error: 'chatId is required' });
     return;
   }
 
-  const chat = getChatSession(Number(chatId));
+  const chat = res.locals.chat;
   if (!chat) {
     res.status(404).json({ error: 'Chat session not found' });
     return;

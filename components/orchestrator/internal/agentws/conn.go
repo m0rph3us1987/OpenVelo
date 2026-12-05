@@ -15,12 +15,18 @@ import (
 	"openvelo/orchestrator/internal/wsclient"
 )
 
-func ConnectToAgent(ctx context.Context, jobID int64, containerID, host string, port int, jobTitle, story string, retryCount int) error {
+func ConnectToAgent(ctx context.Context, jobID int64, containerID, host string, port int, jobTitle, story string, retryCount int, workflowYAML string) error {
 	cfg := config.Instance.GetSnapshot()
 	js := status.DefaultTracker.InitJobStatus(jobID, time.Now().Format(time.RFC3339), cfg.MaxRetries, &retryCount)
 	broadcastInitialStage(jobID, js)
 
-	handshake := AgentHandshakeMessage{
+	handshake := buildAgentHandshake(&cfg, jobID, jobTitle, story, workflowYAML)
+	return runJobWebSocket(ctx, jobID, containerID, host, port, "agent", handshake, retryCount)
+}
+
+// buildAgentHandshake assembles the coder-workflow handshake sent to agent2.
+func buildAgentHandshake(cfg *config.GlobalConfig, jobID int64, jobTitle, story, workflowYAML string) AgentHandshakeMessage {
+	return AgentHandshakeMessage{
 		Type:  "handshake",
 		JobID: jobID,
 		Config: AgentHandshakeConfig{
@@ -38,20 +44,26 @@ func ConnectToAgent(ctx context.Context, jobID int64, containerID, host string, 
 			JobTitle:           jobTitle,
 			Story:              story,
 			AgentMaxTimeout:    cfg.AgentMaxTimeout,
+			Workflow:           workflowYAML,
 		},
 	}
-	return runJobWebSocket(ctx, jobID, containerID, host, port, "agent", handshake, retryCount)
 }
 
 // ConnectToTester mirrors ConnectToAgent but sends the tester-flavoured
-// handshake (with repo_branch and test_plan) to a spawned tester container.
-// The tester's WS server is exposed on the same port that was published
-// from the container.
-func ConnectToTester(ctx context.Context, jobID int64, containerID, host string, port int, jobTitle, story string, retryCount int, passedTests string) error {
+// handshake (with repo_branch and test_plan) to an agent2 container
+// running a tester workflow. Its WS server is exposed on the same port
+// that was published from the container.
+func ConnectToTester(ctx context.Context, jobID int64, containerID, host string, port int, jobTitle, story string, retryCount int, passedTests, workflowYAML string) error {
 	cfg := config.Instance.GetSnapshot()
 	js := status.DefaultTracker.InitJobStatus(jobID, time.Now().Format(time.RFC3339), cfg.MaxRetries, &retryCount)
 	broadcastInitialStage(jobID, js)
 
+	handshake := buildTesterHandshake(&cfg, jobID, jobTitle, story, passedTests, workflowYAML)
+	return runJobWebSocket(ctx, jobID, containerID, host, port, "tester", handshake, retryCount)
+}
+
+// buildTesterHandshake assembles the tester-workflow handshake sent to agent2.
+func buildTesterHandshake(cfg *config.GlobalConfig, jobID int64, jobTitle, story, passedTests, workflowYAML string) TesterHandshakeMessage {
 	// The tester treats the job's `story` (description) as the test plan
 	// — that's the natural source for "what to test" in this iteration.
 	testPlan := story
@@ -59,7 +71,7 @@ func ConnectToTester(ctx context.Context, jobID int64, containerID, host string,
 		testPlan = cfg.TestPlan
 	}
 
-	handshake := TesterHandshakeMessage{
+	return TesterHandshakeMessage{
 		Type:  "handshake",
 		JobID: jobID,
 		Config: TesterHandshakeConfig{
@@ -76,9 +88,9 @@ func ConnectToTester(ctx context.Context, jobID int64, containerID, host string,
 			Story:           story,
 			AgentMaxTimeout: cfg.AgentMaxTimeout,
 			PassedTests:     passedTests,
+			Workflow:        workflowYAML,
 		},
 	}
-	return runJobWebSocket(ctx, jobID, containerID, host, port, "tester", handshake, retryCount)
 }
 
 // runJobWebSocket is the shared dial → handshake → read-loop plumbing
@@ -111,6 +123,9 @@ func runJobWebSocket(ctx context.Context, jobID int64, containerID, host string,
 	defer DefaultManager.UnregisterAgent(jobID)
 
 	fmt.Printf("Connected to %s for job %d. Sending handshake...\n", kind, jobID)
+	// Handshakes embed the full workflow YAML (can be ~100KB). gorilla's
+	// WriteMessage fragments as needed and applies no size limit, and
+	// agent2's read side is configured to accept large frames.
 	handshakeBytes, err := json.Marshal(handshake)
 	if err != nil {
 		conn.Close()
@@ -176,6 +191,8 @@ func runJobWebSocket(ctx context.Context, jobID int64, containerID, host string,
 
 	go func() {
 		defer close(readLoopDone)
+		// Release any CheckpointAgent waiter once the connection is gone.
+		defer DefaultManager.NotifyCheckpointDone(jobID)
 		for {
 			_, messageBytes, err := conn.ReadMessage()
 			if err != nil {
@@ -187,6 +204,10 @@ func runJobWebSocket(ctx context.Context, jobID int64, containerID, host string,
 			}
 
 			switch payload.Type {
+			case "checkpoint_done":
+				fmt.Printf("[JOB %d] Checkpoint acknowledged.\n", jobID)
+				DefaultManager.NotifyCheckpointDone(jobID)
+
 			case "status", "info", "error", "warn", "stdout", "stderr":
 				resetInactivity()
 				if payload.Type == "stdout" || payload.Type == "stderr" {
@@ -218,15 +239,15 @@ func runJobWebSocket(ctx context.Context, jobID int64, containerID, host string,
 				if payload.Usage != nil {
 					snapshot := status.DefaultTracker.UpdateJobUsage(jobID, *payload.Usage)
 					wsclient.GetClient().Send(map[string]interface{}{
-						"type":             "job_usage_update",
-						"jobId":            jobID,
-						"totalTokens":      snapshot.TotalTokens,
-						"inputTokens":      snapshot.InputTokens,
-						"outputTokens":     snapshot.OutputTokens,
+						"type":              "job_usage_update",
+						"jobId":             jobID,
+						"totalTokens":       snapshot.TotalTokens,
+						"inputTokens":       snapshot.InputTokens,
+						"outputTokens":      snapshot.OutputTokens,
 						"cachedReadTokens":  snapshot.CachedReadTokens,
 						"cachedWriteTokens": snapshot.CachedWriteTokens,
-						"cost":             snapshot.Cost,
-						"timestamp":        time.Now().Format(time.RFC3339),
+						"cost":              snapshot.Cost,
+						"timestamp":         time.Now().Format(time.RFC3339),
 					})
 				}
 
@@ -325,6 +346,10 @@ func runJobWebSocket(ctx context.Context, jobID int64, containerID, host string,
 	timerMu.Unlock()
 
 	conn.Close()
+
+	// Containers/images the agent created via the host Docker socket never
+	// outlive the job, even when the agent container itself is kept.
+	docker.GetManager().CleanupAgentDocker(containerID)
 
 	if DefaultManager.IsJobStopped(jobID) {
 		DefaultManager.ClearStoppedJob(jobID)

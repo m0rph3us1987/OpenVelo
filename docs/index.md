@@ -9,7 +9,7 @@ This folder contains the knowledge bundle for the OpenVelo project, adhering to 
 | **Web UI — Mobile Layer** | Mobile/tablet detection (`useIsMobile`), lazy-loaded mobile views, and the `MobileRoutes` branch in `SecurityRouter`. | [components/web-ui-mobile.md](components/web-ui-mobile.md) |
 | **Orchestrator** | The Go process responsible for managing agent Docker containers and forwarding logs via WebSocket. | [components/orchestrator.md](components/orchestrator.md) |
 | **Agent** | The containerized AI implementation loop (setup → blueprint → implement → test → review → document → push). | [components/agent.md](components/agent.md) |
-| **Tester** | The containerized AI QA loop for `jobs.type = 'test'`: setup → plan → per-entry execute → verdict, driving a real X11 desktop via an MCP accessibility controller. | [components/tester.md](components/tester.md) |
+| **Tester** | Test jobs run by agent2 with the project's tester workflow: setup → plan → per-entry execute → verdict, driving a real X11 desktop via an MCP accessibility controller. | [components/tester.md](components/tester.md) |
 | **GBFS** | A FUSE filesystem exposing a git branch as a mountable directory, used for instantly mounting repositories into agent containers instead of cloning. | [components/gbfs.md](components/gbfs.md) |
 | **Pipelines** | Execution pipelines, dependency model, and the retry architecture. | [core/pipelines.md](core/pipelines.md) |
 | **Planning Workflows** | The database-driven `collecting` stage state machine. | [core/planning-workflows.md](core/planning-workflows.md) |

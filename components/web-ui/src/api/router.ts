@@ -1,7 +1,7 @@
 import { Router, Request, Response, NextFunction } from 'express';
 import fs from 'fs';
-import path from 'path';
-import { requireAuth, requireAdmin, requireProjectAccess } from './middleware/auth';
+import { chatStorage, ChatStorageError } from '../lib/chat-storage';
+import { requireAuth, requireAdmin, requireProjectContext, requireChatAccess } from './middleware/auth';
 import { authRouter } from './routes/auth';
 import { settingsRouter } from './routes/settings';
 import { themesRouter } from './routes/themes';
@@ -9,13 +9,15 @@ import { projectsRouter } from './routes/projects';
 import { modelsRouter } from './routes/models';
 import { usersRouter } from './routes/users';
 import { groupsRouter } from './routes/groups';
+import { llmEndpointsRouter } from './routes/llm-endpoints';
 import { chatsRouter } from './routes/chats';
 import { domainsRouter } from './routes/domains';
 import { planRouter } from './routes/plan';
 import { uploadRouter } from './routes/uploads';
-import { createChatSession, getChatSession, deleteChatSession, getChatDir } from '../lib/db';
+import { workflowsRouter } from './routes/workflows';
+import { createChatSession, deleteChatSession } from '../lib/db';
 import { runWorkflow } from '../lib/workflow';
-import { serveRegistry } from '../lib/opencode-serve-registry';
+import { serveRegistry } from '../lib/agent2-session-registry';
 import { wsManager } from '../lib/websocket-manager';
 import { unmountGbfsIfMounted } from '../lib/repo-clone';
 
@@ -41,17 +43,20 @@ apiRouter.use('/projects', projectsRouter);
 apiRouter.use('/models', modelsRouter);
 apiRouter.use('/users', requireAuth, usersRouter);
 apiRouter.use('/groups', requireAuth, requireAdmin, groupsRouter);
+apiRouter.use('/llm-endpoints', requireAuth, requireAdmin, llmEndpointsRouter);
 apiRouter.use('/chats', chatsRouter);
 apiRouter.use('/domains', domainsRouter);
 apiRouter.use('/plan', planRouter);
 apiRouter.use('/uploads', uploadRouter);
+apiRouter.use('/workflows', requireAuth, workflowsRouter);
 
 // Direct endpoint routes for /api/chatCreate and /api/chatOpen (frontend expects these paths)
-apiRouter.post('/chatCreate', requireProjectAccess, (req: Request, res: Response) => {
+apiRouter.post('/chatCreate', requireProjectContext({ source: 'body', key: 'project_id' }), (req: Request, res: Response) => {
   const body = req.body;
   console.log(`[${new Date().toISOString()}] POST /api/chatCreate - body:`, JSON.stringify(body));
 
-  const { mode, name, project_id } = body;
+  const { mode, name } = body;
+  const project_id = res.locals.project.id;
   if (!mode || !name || !project_id) {
     res.status(400).json({ error: 'mode, name, and project_id are required' });
     return;
@@ -73,7 +78,7 @@ apiRouter.post('/chatCreate', requireProjectAccess, (req: Request, res: Response
   res.status(201).json(chat);
 });
 
-apiRouter.post('/chatOpen', requireProjectAccess, (req: Request, res: Response) => {
+apiRouter.post('/chatOpen', requireChatAccess({ source: 'body', key: 'id' }), (req: Request, res: Response) => {
   const body = req.body;
   console.log(`[${new Date().toISOString()}] POST /api/chatOpen - body:`, JSON.stringify(body));
 
@@ -83,7 +88,7 @@ apiRouter.post('/chatOpen', requireProjectAccess, (req: Request, res: Response) 
     return;
   }
 
-  const chat = getChatSession(Number(id));
+  const chat = res.locals.chat;
   if (!chat) {
     res.status(404).json({ error: 'Chat session not found' });
     return;
@@ -91,12 +96,12 @@ apiRouter.post('/chatOpen', requireProjectAccess, (req: Request, res: Response) 
   console.log(`[${new Date().toISOString()}] chatOpen - opened chat id=${id}, project_id=${project_id}`);
 
   // Trigger workflow in background after giving frontend time to establish WebSocket
-  setTimeout(() => runWorkflow(Number(id)), 300);
+  setTimeout(() => runWorkflow(chat.id), 300);
 
   res.json({ success: true, chat });
 });
 
-apiRouter.post('/chatDelete', requireProjectAccess, async (req: Request, res: Response) => {
+apiRouter.post('/chatDelete', requireChatAccess({ source: 'body', key: 'id' }), async (req: Request, res: Response) => {
   const body = req.body;
   console.log(`[${new Date().toISOString()}] POST /api/chatDelete - body:`, JSON.stringify(body));
 
@@ -106,8 +111,8 @@ apiRouter.post('/chatDelete', requireProjectAccess, async (req: Request, res: Re
     return;
   }
 
-  const chatId = Number(id);
-  const chat = getChatSession(chatId);
+  const chat = res.locals.chat;
+  const chatId = chat.id;
   if (!chat) {
     res.status(404).json({ error: 'Chat session not found' });
     return;
@@ -115,19 +120,26 @@ apiRouter.post('/chatDelete', requireProjectAccess, async (req: Request, res: Re
 
   console.log(`[${new Date().toISOString()}] chatDelete - cleaning up chat ${chatId}`);
 
-  // 1. Kill opencode server if running
-  console.log(`[${new Date().toISOString()}] chatDelete - killing opencode server for chat ${chatId}`);
-  serveRegistry.shutdown(chatId);
-
-  // 2. Delete chat directory
-  const chatDir = getChatDir(chatId, chat.project_id);
-  await unmountGbfsIfMounted(path.join(chatDir, 'repository'));
-  console.log(`[${new Date().toISOString()}] chatDelete - deleting chat directory: ${chatDir}`);
-  if (fs.existsSync(chatDir)) {
-    fs.rmSync(chatDir, { recursive: true, force: true });
+  try {
+    const storage = chatStorage(chatId, chat.project_id);
+    const chatDir = storage.directory();
+    const repository = storage.directory('repository');
+    // Validate both paths before stopping processes or unmounting anything.
+    serveRegistry.shutdown(chatId);
+    if (repository) await unmountGbfsIfMounted(repository);
+    if (chatDir) {
+      // Unmounting yields; recheck ancestry before recursive deletion. rm does
+      // not follow links inside the tree (repositories may contain them).
+      if (storage.directory() !== chatDir) throw new ChatStorageError();
+      storage.directory('repository');
+      fs.rmSync(chatDir, { recursive: true, force: true });
+    }
+  } catch (err) {
+    res.status(err instanceof ChatStorageError ? 400 : 500).json({ error: 'Failed to clean chat artifacts' });
+    return;
   }
 
-  // 3. Delete DB record
+  // Delete the DB record only after cleanup succeeds.
   const projectId = chat.project_id;
   deleteChatSession(chatId);
   console.log(`[${new Date().toISOString()}] chatDelete - deleted chat id=${chatId}`);

@@ -6,7 +6,7 @@ Stages are routed by `getHandler(stage, sub_stage)` in `components/web-ui/src/li
 
 | Stage | Substages | Prompt | Handler | Notes |
 |-------|-----------|--------|---------|-------|
-| `init` | `''`, `'mounting'`, `'starting'`, `'error'` | (none — uses `mountAndCheckout` and `serveRegistry`) | `stage-init.ts` | Cleans `chatDir`, mounts the project repo via GBFS, writes both `opencode.json` and `kilo.json` (whitelisting `/SKILLS` and `/tmp`), spawns `kilo serve`, transitions to `analyzing`. Owns its own `addPatToUrl()`. |
+| `init` | `''`, `'mounting'`, `'starting'`, `'error'` | (none — uses `mountAndCheckout` and `serveRegistry`) | `stage-init.ts` | Cleans `chatDir`, mounts the project repo via GBFS, starts the chat's agent2 session server (`agent2 -session-server`, file tools confined to the chat dir + SKILLS + temp dir), transitions to `analyzing`. Owns its own `addPatToUrl()`. |
 | `analyzing` | `''`, `'analyzing'`, `'error'` | `plan-analyze.md` | `stage-analyzing.ts` | Calls `analyzer_model`. Produces `repository/REPOSITORY.md`. Branches on `chat.mode`: `verify` → `verify/upload`; `plan` → `collecting/new`. |
 | `collecting` | `''`, `'new'`, `'user'`, `'system'`, `'error'` | `plan-collecting.md` | `stage-collecting.ts` | Conversational Q&A. Uses `chat_model`. The `user`/`system` substages alternate; `ready_for_next_stage` triggers transition to `domain/plan` (or final assessment). See [planning-workflows.md](planning-workflows.md). |
 | `domain` | `''`, `'plan'`, `'quiz'`, `'error'` | `plan-domain.md` | `stage-domain.ts` | Generates `domains` + `domain_questions`. `quiz` substage is a no-op stub. Transitions to `requirement` or to `final_assessment` per chat mode. |
@@ -31,6 +31,6 @@ Each stage with an `error` sub_stage has a corresponding retry endpoint (sets `r
 ## Common Patterns
 
 - **`getSkillsDir()`** — every prompt has `{SKILLS_DIR}` substituted via `getSkillsDir()` from `src/lib/skills.ts`. See [../openvelo/architecture/...](.) (Skills section in the agent doc and the `getSkillsDir` resolution rules).
-- **`kilo serve` per chat** — each chat session has its own `kilo serve` daemon owned by `serveRegistry.getOrCreate(chatId, chatDir, process.env)`. (The `opencode-serve-*` filenames are kept for naming continuity, but the spawned binary is now `kilo`.) Each stage gets its own `sessionId` stored in the registry.
+- **agent2 session server per chat** — each chat session has its own `agent2 -session-server` process owned by `serveRegistry.getOrCreate(chatId, chatDir, process.env)` (`src/lib/agent2-session-registry.ts`). Each stage gets its own `sessionId` stored in the registry. Every message carries the LLM endpoint resolved from the project's phase model (`chat`, `analyzer`, `requirement`, `planning`) configured under **Settings → LLM Endpoints**.
 - **Logger service** — every stage calls `loggerService.appendVerbose(chatId, 'workflow:<stage>', ...)` and broadcasts to the chat's WebSocket room.
-- **JSON parse-with-retry** — `parseJsonWithRetry(client, sessionId, resultText, modelKey, models)` (in `stage-plan.ts`) is the shared helper for the "ask the LLM to fix its JSON" loop.
+- **JSON parse-with-retry** — `parseJsonWithRetry(client, sessionId, resultText, expectedKey, target)` (in `stage-plan.ts`) is the shared helper for the "ask the LLM to fix its JSON" loop.

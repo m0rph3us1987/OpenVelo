@@ -1,3 +1,13 @@
+# ── agent2 session server (planning/verify runtime) ──────────────────────────
+# Built from the `agent2` named build context (components/agent2), passed via
+# `docker build --build-context agent2=../agent2` or compose additional_contexts.
+FROM golang:1.24-bookworm AS agent2-build
+WORKDIR /src
+COPY --from=agent2 go.mod go.sum ./
+RUN go mod download
+COPY --from=agent2 . .
+RUN CGO_ENABLED=0 go build -trimpath -ldflags "-s -w" -o /out/agent2 ./cmd/agent
+
 FROM node:20-bookworm-slim
 
 WORKDIR /app
@@ -19,11 +29,8 @@ RUN apt-get update && apt-get install -y \
     && apt-get update && apt-get install -y gh \
     && rm -rf /var/lib/apt/lists/*
 
-# ── AI CLI tools ──────────────────────────────────────────────────────────────
-# Install all CLIs in one layer — same packages as the agent image.
-# Pinned to 7.3.45 to stay compatible with the agent's ACP plan/todo handling.
-RUN npm install -g \
-    @kilocode/cli@7.3.45
+# agent2 session server used by the planning/verify stages.
+COPY --from=agent2-build /out/agent2 /usr/local/bin/agent2
 
 COPY package*.json ./
 COPY .npmrc* ./
@@ -38,9 +45,6 @@ COPY . .
 
 # Build Vite SPA
 RUN npm run build
-
-# Create kilo config directories
-RUN mkdir -p /root/.local/share/kilo /root/.config/kilo
 
 ENV NODE_ENV=production
 ENV PORT=3000

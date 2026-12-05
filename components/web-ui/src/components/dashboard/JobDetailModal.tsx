@@ -21,7 +21,6 @@ import { StateBadge } from './StateBadge';
 import { JobTypeBadge } from './JobTypeBadge';
 import { parseSqliteDate, cn } from '@/lib/utils';
 import { useJobWebSocket } from '@/hooks/useJobWebSocket';
-import { wsManager } from '@/lib/websocket-manager';
 import { Button } from '@/components/ui/button';
 import {
   Dialog,
@@ -280,12 +279,12 @@ function UsagePanel({
           <div className="space-y-1.5 text-xs">
             <Row
               label="Input (incl. cache)"
-              hint="Cumulative input context. Includes cache read + write, matching the Kilo CLI's 'Context' display."
+              hint="Cumulative input context. Includes cache read + write, matching the usual 'Context' display of coding CLIs."
               value={hasInput ? formatNumber(usage?.inputTokens) : undefined}
             />
             <Row
               label="Output (incl. reasoning)"
-              hint="Cumulative output tokens. Includes reasoning, matching the Kilo CLI's 'Context' display."
+              hint="Cumulative output tokens. Includes reasoning, matching the usual 'Context' display of coding CLIs."
               value={hasOutput ? formatNumber(usage?.outputTokens) : undefined}
             />
             {(hasCacheRead || hasCacheWrite) && (
@@ -306,7 +305,7 @@ function UsagePanel({
             )}
             <Row
               label="Total"
-              hint="Cumulative total. Sum of the four cumulative sub-fields above (cache is double-counted; matches the Kilo CLI's per-turn formula)."
+              hint="Cumulative total. Sum of the four cumulative sub-fields above (cache is double-counted, matching the common per-turn formula)."
               value={hasTotal ? formatNumber(usage?.totalTokens) : undefined}
             />
           </div>
@@ -682,10 +681,6 @@ function JobDetailContentBody({ job, dockerImage, maxRetries, onClose, variant =
     };
 
     return () => {
-      // Synchronously remove this socket from the manager so a subsequent
-      // effect run (e.g. React 19 StrictMode dev double-mount) cannot
-      // broadcast to a stale socket.
-      wsManager.unregister(ws);
       ws.onclose = null;
       ws.onerror = null;
       ws.onmessage = null;

@@ -1,0 +1,17 @@
+# Fixture system coder workflow
+name: coder
+kind: coder
+description: Fixture coder workflow
+roles:
+  implementer:
+    prompt_text: Implement the story.
+steps:
+  - id: implementing
+    agent: { role: implementer, task: implement it }
+    routes:
+      - if: failed
+        next: implementing
+    next: push
+  - id: push
+    builtin: push
+    next: end

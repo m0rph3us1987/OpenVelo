@@ -6,8 +6,8 @@ import Database from 'better-sqlite3';
 import express from 'express';
 import supertest from 'supertest';
 import { resetTestDb, closeDb } from '@/lib/db';
-import { serveRegistry } from '@/lib/opencode-serve-registry';
-import type { OpenCodeServeClient } from '@/lib/opencode-serve-client';
+import { serveRegistry } from '@/lib/agent2-session-registry';
+import type { Agent2SessionClient } from '@/lib/agent2-session-client';
 import { handleVerify, _setLoggerServiceForTest, LoggerServiceLike } from '@/lib/workflow/stage-verify';
 import { chatsRouter } from '@/api/routes/chats';
 import { transitionTo } from '@/lib/workflow/index';
@@ -221,7 +221,7 @@ describe('stage-verify handler', () => {
       _chatId: number,
       _chatDir: string,
       _env: Record<string, string | undefined>
-    ) => mockClient as unknown as OpenCodeServeClient;
+    ) => mockClient as unknown as Agent2SessionClient;
 
     await handleVerify(1);
 
@@ -253,7 +253,7 @@ describe('stage-verify handler', () => {
       _chatId: number,
       _chatDir: string,
       _env: Record<string, string | undefined>
-    ) => mockClient as unknown as OpenCodeServeClient;
+    ) => mockClient as unknown as Agent2SessionClient;
 
     await handleVerify(1);
 
@@ -284,7 +284,7 @@ describe('stage-verify handler', () => {
       _chatId: number,
       _chatDir: string,
       _env: Record<string, string | undefined>
-    ) => mockClient as unknown as OpenCodeServeClient;
+    ) => mockClient as unknown as Agent2SessionClient;
 
     await handleVerify(1);
 
@@ -315,7 +315,7 @@ describe('stage-verify handler', () => {
       _chatId: number,
       _chatDir: string,
       _env: Record<string, string | undefined>
-    ) => mockClient as unknown as OpenCodeServeClient;
+    ) => mockClient as unknown as Agent2SessionClient;
 
     await handleVerify(1);
 
@@ -346,7 +346,7 @@ describe('stage-verify handler', () => {
       _chatId: number,
       _chatDir: string,
       _env: Record<string, string | undefined>
-    ) => mockClient as unknown as OpenCodeServeClient;
+    ) => mockClient as unknown as Agent2SessionClient;
 
     await handleVerify(1);
 
@@ -377,7 +377,7 @@ describe('stage-verify handler', () => {
       _chatId: number,
       _chatDir: string,
       _env: Record<string, string | undefined>
-    ) => mockClient as unknown as OpenCodeServeClient;
+    ) => mockClient as unknown as Agent2SessionClient;
 
     await handleVerify(1);
 
@@ -418,7 +418,7 @@ describe('stage-verify handler', () => {
         _chatId: number,
         _chatDir: string,
         _env: Record<string, string | undefined>
-      ) => mockClient as unknown as OpenCodeServeClient;
+      ) => mockClient as unknown as Agent2SessionClient;
 
       await handleVerify(1);
 
@@ -427,7 +427,7 @@ describe('stage-verify handler', () => {
 
       const messages = logs.map(l => l.message);
       assert.ok(messages.includes('Starting verify analysis'), `Expected 'Starting verify analysis', got: ${JSON.stringify(messages)}`);
-      assert.ok(messages.includes('OpenCode session created'), `Expected 'OpenCode session created', got: ${JSON.stringify(messages)}`);
+      assert.ok(messages.includes('Agent session created'), `Expected 'Agent session created', got: ${JSON.stringify(messages)}`);
       assert.ok(messages.includes('Loading verify prompt'), `Expected 'Loading verify prompt', got: ${JSON.stringify(messages)}`);
       assert.ok(messages.includes('ORIGINAL_REQUIREMENT.md read successfully'), `Expected 'ORIGINAL_REQUIREMENT.md read successfully', got: ${JSON.stringify(messages)}`);
       assert.ok(messages.some(m => m.startsWith('Sending verify prompt')), `Expected 'Sending verify prompt', got: ${JSON.stringify(messages)}`);
@@ -467,7 +467,7 @@ describe('stage-verify handler', () => {
         _chatId: number,
         _chatDir: string,
         _env: Record<string, string | undefined>
-      ) => mockClient as unknown as OpenCodeServeClient;
+      ) => mockClient as unknown as Agent2SessionClient;
 
       await handleVerify(1);
 
@@ -507,7 +507,7 @@ describe('stage-verify handler', () => {
         _chatId: number,
         _chatDir: string,
         _env: Record<string, string | undefined>
-      ) => mockClient as unknown as OpenCodeServeClient;
+      ) => mockClient as unknown as Agent2SessionClient;
 
       await handleVerify(1);
 
@@ -548,7 +548,7 @@ describe('stage-verify handler', () => {
         _chatId: number,
         _chatDir: string,
         _env: Record<string, string | undefined>
-      ) => mockClient as unknown as OpenCodeServeClient;
+      ) => mockClient as unknown as Agent2SessionClient;
 
       await handleVerify(1);
 
@@ -673,7 +673,7 @@ describe('stage-verify handler', () => {
         _chatId: number,
         _chatDir: string,
         _env: Record<string, string | undefined>
-      ) => mockClient as unknown as OpenCodeServeClient;
+      ) => mockClient as unknown as Agent2SessionClient;
 
       await handleVerify(1);
 
@@ -713,7 +713,7 @@ describe('stage-verify handler', () => {
         _chatId: number,
         _chatDir: string,
         _env: Record<string, string | undefined>
-      ) => mockClient as unknown as OpenCodeServeClient;
+      ) => mockClient as unknown as Agent2SessionClient;
 
       await handleVerify(1);
 
@@ -753,7 +753,7 @@ describe('stage-verify handler', () => {
         _chatId: number,
         _chatDir: string,
         _env: Record<string, string | undefined>
-      ) => mockClient as unknown as OpenCodeServeClient;
+      ) => mockClient as unknown as Agent2SessionClient;
 
       await handleVerify(1);
 
@@ -785,7 +785,7 @@ describe('stage-verify handler', () => {
         _chatId: number,
         _chatDir: string,
         _env: Record<string, string | undefined>
-      ) => mockClient as unknown as OpenCodeServeClient;
+      ) => mockClient as unknown as Agent2SessionClient;
 
       await handleVerify(1);
 
@@ -828,7 +828,7 @@ describe('stage-verify handler', () => {
         _chatId: number,
         _chatDir: string,
         _env: Record<string, string | undefined>
-      ) => mockClient as unknown as OpenCodeServeClient;
+      ) => mockClient as unknown as Agent2SessionClient;
 
       await handleVerify(1);
 
@@ -880,7 +880,7 @@ describe('stage-verify handler', () => {
           createSession: async () => 'session',
           sendMessage: async () => ({ parts: [{ type: 'text', text: '{}' }] })
         };
-        return mockClient as unknown as OpenCodeServeClient;
+        return mockClient as unknown as Agent2SessionClient;
       };
 
       const request = supertest(app);

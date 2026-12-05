@@ -10,18 +10,24 @@ import (
 )
 
 type Manager struct {
-	mu               sync.RWMutex
-	activeAgents     map[int64]*websocket.Conn
-	stoppedJobs      map[int64]bool
-	wssShuttingDown  bool
+	mu                sync.RWMutex
+	activeAgents      map[int64]*websocket.Conn
+	stoppedJobs       map[int64]bool
+	wssShuttingDown   bool
+	checkpointWaiters map[int64]chan struct{}
+	checkpointTimeout time.Duration
+	// writeMu serialises checkpoint writes (gorilla allows one writer).
+	writeMu sync.Mutex
 }
 
 var DefaultManager = NewManager()
 
 func NewManager() *Manager {
 	return &Manager{
-		activeAgents: make(map[int64]*websocket.Conn),
-		stoppedJobs:  make(map[int64]bool),
+		activeAgents:      make(map[int64]*websocket.Conn),
+		stoppedJobs:       make(map[int64]bool),
+		checkpointWaiters: make(map[int64]chan struct{}),
+		checkpointTimeout: 60 * time.Second,
 	}
 }
 
@@ -91,41 +97,63 @@ func (m *Manager) CheckpointAllAgents() {
 	wg.Wait()
 }
 
+// CheckpointAgent asks the agent to checkpoint and waits (up to the grace
+// period) for its checkpoint_done reply. It never reads from conn itself:
+// gorilla/websocket allows only one concurrent reader, and the job's main
+// read loop in runJobWebSocket owns the connection. That loop forwards
+// checkpoint_done (and connection loss) via NotifyCheckpointDone.
 func (m *Manager) CheckpointAgent(jobID int64, conn *websocket.Conn) {
 	if conn == nil {
 		return
 	}
-	done := make(chan struct{})
-	timer := time.NewTimer(60 * time.Second)
+	done := m.registerCheckpointWaiter(jobID)
+	defer m.unregisterCheckpointWaiter(jobID, done)
+
+	timer := time.NewTimer(m.checkpointTimeout)
 	defer timer.Stop()
 
 	msg := map[string]string{"type": "checkpoint"}
 	data, _ := json.Marshal(msg)
-	_ = conn.WriteMessage(websocket.TextMessage, data)
-
-	go func() {
-		for {
-			_, message, err := conn.ReadMessage()
-			if err != nil {
-				close(done)
-				return
-			}
-			var payload struct {
-				Type string `json:"type"`
-			}
-			if err := json.Unmarshal(message, &payload); err == nil {
-				if payload.Type == "checkpoint_done" {
-					fmt.Printf("[JOB %d] Checkpoint acknowledged.\n", jobID)
-					close(done)
-					return
-				}
-			}
-		}
-	}()
+	m.writeMu.Lock()
+	err := conn.WriteMessage(websocket.TextMessage, data)
+	m.writeMu.Unlock()
+	if err != nil {
+		return
+	}
 
 	select {
 	case <-done:
 	case <-timer.C:
 		fmt.Printf("[JOB %d] Checkpoint grace period elapsed.\n", jobID)
+	}
+}
+
+// NotifyCheckpointDone releases any CheckpointAgent call waiting on jobID.
+// Called by the job's read loop on checkpoint_done and when the loop exits.
+func (m *Manager) NotifyCheckpointDone(jobID int64) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if ch, ok := m.checkpointWaiters[jobID]; ok {
+		close(ch)
+		delete(m.checkpointWaiters, jobID)
+	}
+}
+
+func (m *Manager) registerCheckpointWaiter(jobID int64) chan struct{} {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if ch, ok := m.checkpointWaiters[jobID]; ok {
+		return ch
+	}
+	ch := make(chan struct{})
+	m.checkpointWaiters[jobID] = ch
+	return ch
+}
+
+func (m *Manager) unregisterCheckpointWaiter(jobID int64, ch chan struct{}) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if cur, ok := m.checkpointWaiters[jobID]; ok && cur == ch {
+		delete(m.checkpointWaiters, jobID)
 	}
 }

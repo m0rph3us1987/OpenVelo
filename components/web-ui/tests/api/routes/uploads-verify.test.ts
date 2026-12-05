@@ -11,7 +11,7 @@ import { uploadRouter } from '@/api/routes/uploads';
 import type { User } from '@/lib/types';
 import { signJwt } from '@/lib/auth';
 import { getSessionSecret } from '@/lib/session';
-import { serveRegistry } from '@/lib/opencode-serve-registry';
+import { serveRegistry } from '@/lib/agent2-session-registry';
 
 function createTables(db: Database.Database): void {
   db.exec(`

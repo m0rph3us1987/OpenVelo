@@ -1,9 +1,9 @@
 import fs from 'fs';
 import path from 'path';
-import { getChatSession, getProject, getChatDir, getChatMessages, getProjectModels, getRequirementOutlines, insertRequirementOutline, insertRequirementSection, deleteRequirementOutlinesByChatId, deleteRequirementSectionsByChatId, updateRequirementOutlineStatus, updateRequirementOutlineLogs } from '@/lib/db';
+import { getChatSession, getProject, getChatDir, getChatMessages, getRequirementOutlines, insertRequirementOutline, insertRequirementSection, deleteRequirementOutlinesByChatId, deleteRequirementSectionsByChatId, updateRequirementOutlineStatus, updateRequirementOutlineLogs } from '@/lib/db';
 import { getSkillsDir } from '@/lib/skills';
-import { serveRegistry } from '@/lib/opencode-serve-registry';
-import { WorkflowAbortError } from '@/lib/opencode-serve-client';
+import { serveRegistry } from '@/lib/agent2-session-registry';
+import { WorkflowAbortError, type LlmTarget } from '@/lib/agent2-session-client';
 import { transitionTo, getWorkflowSignal } from './index';
 import { stageWsManager } from '@/lib/stage-ws-manager';
 import { loggerService } from '@/lib/logger-service';
@@ -21,12 +21,11 @@ interface OutlineResult {
 }
 
 async function parseJsonWithRetry(
-  client: { sendMessage: (sessionId: string, prompt: string, model: string, skipMainLog?: boolean, signal?: AbortSignal) => Promise<{ parts: Array<{ type: string; text?: string }> }> },
+  client: { sendMessage: (sessionId: string, prompt: string, target: LlmTarget, skipMainLog?: boolean, signal?: AbortSignal) => Promise<{ parts: Array<{ type: string; text?: string }> }> },
   sessionId: string,
   resultText: string,
   expectedKey: string,
-  modelKey: keyof { analyzer_model: string; planning_model: string; requirement_model: string; chat_model: string },
-  models: { analyzer_model: string; planning_model: string; requirement_model: string; chat_model: string },
+  target: LlmTarget,
   chatDir: string,
   chatId: number,
   maxAttempts: number = 3,
@@ -66,8 +65,6 @@ async function parseJsonWithRetry(
     return { parsed, finalText: resultText };
   }
 
-  const correctionModel = models[modelKey];
-
   for (let attempt = 1; attempt < maxAttempts; attempt++) {
     if (signal?.aborted) {
       throw new WorkflowAbortError('Aborted during JSON parse retry');
@@ -76,7 +73,7 @@ async function parseJsonWithRetry(
     const correctionPrompt = `The JSON you returned was malformed or incomplete. Return ONLY valid JSON with no additional text. Previous response was:\n${resultText.substring(0, 2000)}\n\nReturn only the corrected JSON.`;
 
     try {
-      const corrected = await client.sendMessage(sessionId, correctionPrompt, correctionModel, false, signal);
+      const corrected = await client.sendMessage(sessionId, correctionPrompt, target, false, signal);
       const correctedText = corrected.parts.find((p: { type?: string }) => p.type === 'text')?.text?.trim() ?? '';
       const correctedParsed = extractJson(correctedText);
       if (correctedParsed && validateWithNode(JSON.stringify(correctedParsed))) {
@@ -177,7 +174,7 @@ async function handleOutline(chatId: number, chatDir: string, repoDir: string, p
     return;
   });
 
-  const models = getProjectModels(projectId);
+  const target: LlmTarget = { projectId, phase: 'requirement' };
   const sessionId = await client.createSession();
 
   const repoContextPath = path.join(repoDir, 'REPOSITORY.md');
@@ -208,7 +205,7 @@ async function handleOutline(chatId: number, chatDir: string, repoDir: string, p
   loggerService.appendVerbose(chatId, 'workflow:requirement', 'Sending outline prompt');
 
   try {
-    const result = await client.sendMessage(sessionId, prompt, models.requirement_model, false, signal);
+    const result = await client.sendMessage(sessionId, prompt, target, false, signal);
 
     const textPart = result.parts.find((p: { type?: string }) => p.type === 'text');
     const resultText = textPart?.text?.trim() ?? '';
@@ -218,8 +215,7 @@ async function handleOutline(chatId: number, chatDir: string, repoDir: string, p
       sessionId,
       resultText,
       'sections',
-      'requirement_model',
-      models,
+      target,
       chatDir,
       chatId,
       3,
@@ -323,7 +319,7 @@ async function handleSections(chatId: number, chatDir: string, repoDir: string, 
     return;
   });
 
-  const models = getProjectModels(projectId);
+  const target: LlmTarget = { projectId, phase: 'requirement' };
 
   const repoContextPath = path.join(repoDir, 'REPOSITORY.md');
   let repoContext = '';
@@ -398,7 +394,7 @@ async function handleSections(chatId: number, chatDir: string, repoDir: string, 
       }, 1000);
 
       try {
-        await client.sendMessage(sessionId, sectionPrompt, models.requirement_model, true, signal);
+        await client.sendMessage(sessionId, sectionPrompt, target, true, signal);
 
         clearInterval(interval);
         const finalLogs = await client.reconstructSessionLogs(sessionId);

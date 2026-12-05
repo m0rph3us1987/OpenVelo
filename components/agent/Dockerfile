@@ -53,7 +53,11 @@ RUN chmod +x /gbfs/gbfs \
 COPY . .
 
 # Setup MCP helper scripts
-RUN cp mcp/run.sh /usr/local/bin/run.sh && chmod 755 /usr/local/bin/run.sh /app/mcp/run.sh /app/mcp/stop.sh
+RUN cp mcp/run.sh /usr/local/bin/run.sh \
+ && cp mcp/stop.sh /usr/local/bin/stop.sh \
+ && ln -sf /usr/local/bin/run.sh /usr/local/bin/start.sh \
+ && ln -sf /app/mcp/run.sh /app/mcp/start.sh \
+ && chmod 755 /usr/local/bin/run.sh /usr/local/bin/start.sh /usr/local/bin/stop.sh /app/mcp/run.sh /app/mcp/start.sh /app/mcp/stop.sh
 
 # Compile TypeScript
 RUN npx tsc

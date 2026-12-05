@@ -1,8 +1,8 @@
 import fs from 'fs';
 import path from 'path';
-import { getChatSession, getProject, getChatDir, getChatMessages, getProjectModels, insertChatMessage, insertMessageOptions } from '@/lib/db';
+import { getChatSession, getProject, getChatDir, getChatMessages, insertChatMessage, insertMessageOptions } from '@/lib/db';
 import { getSkillsDir } from '@/lib/skills';
-import { serveRegistry } from '@/lib/opencode-serve-registry';
+import { serveRegistry } from '@/lib/agent2-session-registry';
 import { transitionTo } from './index';
 import { stageWsManager } from '@/lib/stage-ws-manager';
 
@@ -90,7 +90,6 @@ async function handleSystem(chatId: number, isNewSession: boolean): Promise<void
   }
 
   let prompt: string;
-  const models = getProjectModels(project.id);
 
   if (isNewSession) {
     console.log(`[workflow:final_assessment] New session - loading system prompt`);
@@ -135,7 +134,7 @@ async function handleSystem(chatId: number, isNewSession: boolean): Promise<void
   console.log(`[workflow:final_assessment] Sending prompt to LLM`);
 
   try {
-    const result = await client.sendMessage(sessionId, prompt, models.chat_model);
+    const result = await client.sendMessage(sessionId, prompt, { projectId: project.id, phase: 'chat' });
 
     const textPart = result.parts.find((p: { type?: string }) => p.type === 'text');
     const resultText = textPart?.text?.trim() ?? '';

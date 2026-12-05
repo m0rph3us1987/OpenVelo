@@ -31,6 +31,15 @@ build/
 components/orchestrator/dist/
 components/agent/dist/
 
+# -----------------------------------------------------------------------------
+# Go build output
+# The orchestrator binary is built by scripts/build-orchestrator.mjs and the
+# agent2 binary by scripts/build-agent2.mjs (components/agent2/bin/ is
+# ignored by components/agent2/.gitignore). Neither is source.
+# -----------------------------------------------------------------------------
+components/orchestrator/openvelo-orchestrator
+components/orchestrator/openvelo-orchestrator.exe
+
 # Also ignore any stale compiled artifacts left in src/ from the old convention
 components/orchestrator/src/*.js
 components/orchestrator/src/*.js.map

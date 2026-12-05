@@ -1,28 +1,54 @@
 import { Router, Request, Response } from 'express';
-import path from 'path';
-import fs from 'fs';
 import { requireAuth } from '../middleware/auth';
-import { requireProjectAccess } from '../middleware/auth';
-import { getChatSession, getChatDir } from '@/lib/db';
+import { chatUpload } from '../middleware/chat-upload';
+import { getChatSession, isUserAuthorizedForProject } from '@/lib/db';
+import { chatStorage, ChatStorageError } from '@/lib/chat-storage';
 import { transitionTo } from '@/lib/workflow';
 
 export const uploadRouter = Router();
 
-uploadRouter.post('/chatUpload', requireAuth, (req: Request, res: Response) => {
-  const upload = req.app.get('upload') as ReturnType<typeof import('multer')['default']>;
-  if (!upload) {
-    res.status(500).json({ error: 'Upload middleware not configured' });
-    return;
-  }
+function positiveId(value: unknown): number | undefined {
+  if (typeof value !== 'number' && (typeof value !== 'string' || !/^[1-9]\d*$/.test(value))) return;
+  const id = Number(value);
+  return Number.isSafeInteger(id) && id > 0 ? id : undefined;
+}
 
-  upload.single('file')(req, res, (err) => {
+function authorizedChat(req: Request, res: Response, value: unknown) {
+  const id = positiveId(value);
+  if (!id) { res.status(400).json({ error: 'Invalid chatId' }); return; }
+  const chat = getChatSession(id);
+  if (!chat) { res.status(404).json({ error: 'Chat session not found' }); return; }
+  // Additional selectors cannot override the route's authoritative source.
+  for (const source of [req.query, req.body ?? {}]) {
+    for (const key of ['chatId', 'chat_id', 'projectId', 'project_id']) {
+      if (source[key] === undefined) continue;
+      const supplied = positiveId(source[key]);
+      if (!supplied) { res.status(400).json({ error: `Invalid ${key}` }); return; }
+      if (supplied !== (key.startsWith('project') ? chat.project_id : chat.id)) {
+        res.status(404).json({ error: 'Chat context mismatch' }); return;
+      }
+    }
+  }
+  if (!req.user) { res.status(401).json({ error: 'Unauthorized' }); return; }
+  if (req.user.role !== 'admin' && !isUserAuthorizedForProject(req.user.id, chat.project_id)) {
+    res.status(403).json({ error: 'Forbidden' }); return;
+  }
+  return chat;
+}
+
+function storageError(res: Response, err: unknown) {
+  res.status(err instanceof ChatStorageError ? 400 : 500)
+    .json({ error: err instanceof ChatStorageError ? err.message : 'Chat storage operation failed' });
+}
+
+uploadRouter.post('/chatUpload', requireAuth, (req: Request, res: Response) => {
+  chatUpload.single('file')(req, res, (err) => {
     if (err) {
-      console.error(`[upload] chatUpload error: ${err.message}`);
-      res.status(400).json({ error: err.message });
+      res.status(err.code === 'LIMIT_FILE_SIZE' ? 413 : 400).json({ error: err.message });
       return;
     }
 
-    const { chatId } = req.body as { chatId?: string };
+    const { chatId } = (req.body ?? {}) as { chatId?: string };
     const file = req.file;
 
     if (!chatId || !file) {
@@ -30,111 +56,54 @@ uploadRouter.post('/chatUpload', requireAuth, (req: Request, res: Response) => {
       return;
     }
 
-    const chatIdNum = Number(chatId);
-    const chat = getChatSession(chatIdNum);
-    if (!chat) {
-      res.status(404).json({ error: 'Chat session not found' });
-      return;
-    }
-
-    const chatDir = getChatDir(chatIdNum, chat.project_id);
-    const uploadsDir = path.join(chatDir, 'uploads');
-
-    if (!fs.existsSync(uploadsDir)) {
-      fs.mkdirSync(uploadsDir, { recursive: true });
-    }
-
+    const chat = authorizedChat(req, res, chatId);
+    if (!chat) return;
     const filename = file.originalname;
-    const filepath = path.join(uploadsDir, filename);
 
     try {
-      fs.writeFileSync(filepath, file.buffer);
-      console.log(`[upload] chatUpload - saved file ${filename} for chat ${chatIdNum} to ${filepath}`);
+      const filepath = chatStorage(chat.id, chat.project_id).write(filename, file.buffer, 'uploads', true);
       res.json({ success: true, path: filepath, filename });
     } catch (saveErr) {
-      console.error(`[upload] chatUpload - failed to save file: ${saveErr}`);
-      res.status(500).json({ error: 'Failed to save file' });
+      storageError(res, saveErr);
     }
   });
 });
 
 uploadRouter.get('/chatFiles', requireAuth, (req: Request, res: Response) => {
-  const chatId = parseInt(req.query.chatId as string, 10);
-  if (!chatId || isNaN(chatId)) {
-    res.status(400).json({ error: 'chatId is required' });
-    return;
-  }
-
-  const chat = getChatSession(chatId);
-  if (!chat) {
-    res.status(404).json({ error: 'Chat session not found' });
-    return;
-  }
-
-  const chatDir = getChatDir(chatId, chat.project_id);
-  const uploadsDir = path.join(chatDir, 'uploads');
-
-  if (!fs.existsSync(uploadsDir)) {
-    res.json({ files: [] });
-    return;
-  }
-
+  const chat = authorizedChat(req, res, req.query.chatId);
+  if (!chat) return;
   try {
-    const files = fs.readdirSync(uploadsDir).filter((f) => fs.statSync(path.join(uploadsDir, f)).isFile());
+    const files = chatStorage(chat.id, chat.project_id).list('uploads');
     res.json({ files });
   } catch (err) {
-    console.error(`[upload] chatFiles - failed to read directory: ${err}`);
-    res.status(500).json({ error: 'Failed to read files' });
+    storageError(res, err);
   }
 });
 
 uploadRouter.delete('/chatFile', requireAuth, (req: Request, res: Response) => {
-  const { chatId, filename } = req.body as { chatId?: number | string; filename?: string };
-  if (!chatId || !filename) {
-    res.status(400).json({ error: 'chatId and filename are required' });
-    return;
-  }
-
-  const chatIdNum = Number(chatId);
-  const chat = getChatSession(chatIdNum);
-  if (!chat) {
-    res.status(404).json({ error: 'Chat session not found' });
-    return;
-  }
-
-  const chatDir = getChatDir(chatIdNum, chat.project_id);
-  const filepath = path.join(chatDir, 'uploads', filename);
-
-  if (!fs.existsSync(filepath)) {
-    res.status(404).json({ error: 'File not found' });
-    return;
-  }
-
+  const chat = authorizedChat(req, res, req.body?.chatId);
+  if (!chat) return;
   try {
-    fs.unlinkSync(filepath);
-    console.log(`[upload] chatFile - deleted ${filepath}`);
+    if (!chatStorage(chat.id, chat.project_id).delete(req.body?.filename, 'uploads')) {
+      res.status(404).json({ error: 'File not found' });
+      return;
+    }
     res.json({ success: true });
   } catch (err) {
-    console.error(`[upload] chatFile - failed to delete file: ${err}`);
-    res.status(500).json({ error: 'Failed to delete file' });
+    storageError(res, err);
   }
 });
 
-uploadRouter.post('/uploadOldRequirement', requireProjectAccess, (req: Request, res: Response) => {
-  const upload = req.app.get('upload') as ReturnType<typeof import('multer')['default']>;
-  if (!upload) {
-    res.status(500).json({ error: 'Upload middleware not configured' });
-    return;
-  }
-
-  upload.single('file')(req, res, (err) => {
+uploadRouter.post('/uploadOldRequirement', requireAuth, (req: Request, res: Response) => {
+  chatUpload.single('file')(req, res, (err) => {
     if (err) {
-      console.error(`[upload] uploadOldRequirement error: ${err.message}`);
-      res.status(400).json({ error: err.message });
+      const message = err.message === 'Only .md and .txt files are accepted'
+        ? 'Only .md and .txt files are allowed' : err.message;
+      res.status(err.code === 'LIMIT_FILE_SIZE' ? 413 : 400).json({ error: message });
       return;
     }
 
-    const { chatId } = req.body as { chatId?: string | number };
+    const { chatId } = (req.body ?? {}) as { chatId?: string | number };
     const file = req.file;
 
     if (!chatId || !file) {
@@ -142,21 +111,12 @@ uploadRouter.post('/uploadOldRequirement', requireProjectAccess, (req: Request, 
       return;
     }
 
-    const chatIdNum = Number(chatId);
-    const chat = getChatSession(chatIdNum);
-    if (!chat) {
-      res.status(404).json({ error: 'Chat session not found' });
-      return;
-    }
+    const chat = authorizedChat(req, res, chatId);
+    if (!chat) return;
+    const chatIdNum = chat.id;
 
     if (chat.stage !== 'verify' || chat.sub_stage !== 'upload') {
       res.status(400).json({ error: 'Chat is not in the upload phase' });
-      return;
-    }
-
-    const ext = path.extname(file.originalname).toLowerCase();
-    if (ext !== '.md' && ext !== '.txt') {
-      res.status(400).json({ error: 'Only .md and .txt files are allowed' });
       return;
     }
 
@@ -170,25 +130,14 @@ uploadRouter.post('/uploadOldRequirement', requireProjectAccess, (req: Request, 
       return;
     }
 
-    const chatDir = getChatDir(chatIdNum, chat.project_id);
-
-    if (!fs.existsSync(chatDir)) {
-      res.status(500).json({ error: 'Chat directory not found' });
-      return;
-    }
-
-    const filepath = path.join(chatDir, 'OLD_REQUIREMENT.md');
-
     try {
-      fs.writeFileSync(filepath, file.buffer);
-      console.log(`[upload] uploadOldRequirement - saved file for chat ${chatIdNum} to ${filepath}`);
+      const filepath = chatStorage(chat.id, chat.project_id).write('OLD_REQUIREMENT.md', file.buffer);
 
       transitionTo(chatIdNum, 'verify', 'analysis');
 
       res.status(201).json({ success: true, path: filepath, filename: 'OLD_REQUIREMENT.md' });
     } catch (saveErr) {
-      console.error(`[upload] uploadOldRequirement - failed to save file: ${saveErr}`);
-      res.status(500).json({ error: 'Failed to save file' });
+      storageError(res, saveErr);
     }
   });
 });

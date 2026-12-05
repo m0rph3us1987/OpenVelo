@@ -13,10 +13,12 @@ import {
 import { ScrollArea } from '@/components/ui/scroll-area';
 import { Tabs, TabsList, TabsTrigger, TabsContent } from '@/components/ui/tabs';
 import { Switch } from '@/components/ui/switch';
-import { ModelSelect } from '@/components/ui/model-select';
+import { ProjectModelFields } from '@/components/projects/ProjectModelFields';
+import { WorkflowSelect } from '@/components/projects/WorkflowSelect';
+import { useWorkflows } from '@/hooks/useWorkflows';
 import { cn } from '@/lib/utils';
 import type { ProjectFormData, Project } from '@/lib/types';
-import type { Model } from '@/lib/db';
+import type { ModelRef } from '@/lib/llm-endpoints';
 
 export const DEFAULTS: ProjectFormData = {
   name: '',
@@ -25,9 +27,10 @@ export const DEFAULTS: ProjectFormData = {
   repo_host: 'github',
   repo_url: '',
   repo_pat: '',
-  docker_image: 'openvelo-agent:linux',
-  docker_image_tester: 'openvelo-tester:linux',
-  backend: 'opencode',
+  docker_image: 'openvelo-agent2:linux',
+  coder_workflow_id: null,
+  tester_workflow_id: null,
+  reasoning_overrides: {},
   default_model: '',
   execution_model: '',
   analyzer_model: '',
@@ -42,10 +45,12 @@ export const DEFAULTS: ProjectFormData = {
   staging_branch: 'staging',
   poll_interval: 60000,
   agent_max_timeout: 300,
+  agent_cmd_timeout: 1800,
   max_parallel_jobs: 1,
   max_retries: 3,
   agent_max_retries: 3,
   remove_deleted_containers: true,
+  allow_docker: false,
 };
 
 const TABS = ['general', 'models', 'repo', 'execution'] as const;
@@ -58,10 +63,11 @@ export function toFormData(project: Project): ProjectFormData {
     port: project.port,
     repo_host: project.repo_host || 'github',
     repo_url: project.repo_url,
-    repo_pat: project.repo_pat || '',
+    repo_pat: '',
     docker_image: project.docker_image,
-    docker_image_tester: project.docker_image_tester,
-    backend: project.backend,
+    coder_workflow_id: project.coder_workflow_id ?? null,
+    tester_workflow_id: project.tester_workflow_id ?? null,
+    reasoning_overrides: { ...(project.reasoning_overrides ?? {}) },
     default_model: project.default_model ?? '',
     execution_model: project.execution_model ?? '',
     analyzer_model: project.analyzer_model ?? '',
@@ -76,10 +82,12 @@ export function toFormData(project: Project): ProjectFormData {
     staging_branch: project.staging_branch,
     poll_interval: project.poll_interval,
     agent_max_timeout: project.agent_max_timeout,
+    agent_cmd_timeout: project.agent_cmd_timeout ?? 1800,
     max_parallel_jobs: project.max_parallel_jobs,
     max_retries: project.max_retries ?? 3,
     agent_max_retries: project.agent_max_retries ?? 3,
     remove_deleted_containers: (project.remove_deleted_containers ?? 1) === 1,
+    allow_docker: (project.allow_docker ?? 0) === 1,
   };
 }
 
@@ -91,7 +99,7 @@ interface ProjectFormProps {
   isSubmitting?: boolean;
   activeTabOverride?: string;
   focusFieldOverride?: string | null;
-  models: Model[];
+  models: ModelRef[];
 }
 
 interface FieldProps {
@@ -165,6 +173,7 @@ export function ProjectForm({ initial, suggestedPort, onSubmit, onCancel, isSubm
   );
   const [activeTab, setActiveTab] = React.useState<string>('general');
   const [confirmedTabs, setConfirmedTabs] = React.useState<Set<TabType>>(new Set());
+  const { workflows } = useWorkflows();
 
   React.useEffect(() => {
     if (activeTabOverride) {
@@ -202,6 +211,12 @@ export function ProjectForm({ initial, suggestedPort, onSubmit, onCancel, isSubm
   function setNum(key: keyof ProjectFormData) {
     return (value: string) => {
       setForm((prev) => ({ ...prev, [key]: parseInt(value) || 0 }));
+    };
+  }
+
+  function setWorkflow(key: 'coder_workflow_id' | 'tester_workflow_id') {
+    return (value: number | null) => {
+      setForm((prev) => ({ ...prev, [key]: value }));
     };
   }
 
@@ -294,7 +309,7 @@ export function ProjectForm({ initial, suggestedPort, onSubmit, onCancel, isSubm
                     </div>
                     <Field label="Repo URL" id="repo_url" value={form.repo_url} onChange={set('repo_url')}
                       placeholder="https://your-host.com/owner/repo.git" required />
-                    <Field label="Repo Token" id="repo_pat" type="password" value={form.repo_pat} onChange={set('repo_pat')}
+                    <Field label={initial?.has_repo_pat ? 'Repo Token (saved)' : 'Repo Token'} id="repo_pat" type="password" value={form.repo_pat} onChange={set('repo_pat')}
                       placeholder={initial ? '(unchanged)' : 'Personal Access Token'} />
                     <Field label="Repo Working Branch" id="staging_branch" value={form.staging_branch}
                       onChange={set('staging_branch')} placeholder="staging" />
@@ -310,10 +325,14 @@ export function ProjectForm({ initial, suggestedPort, onSubmit, onCancel, isSubm
 
                 <TabsContent value="execution" className="mt-0 space-y-4">
                   <div className="space-y-4">
-                    <Field label="Docker Image Implementer" id="docker_image" value={form.docker_image} onChange={set('docker_image')}
-                      placeholder="openvelo-agent:linux" />
-                    <Field label="Docker Image Tester" id="docker_image_tester" value={form.docker_image_tester} onChange={set('docker_image_tester')}
-                      placeholder="openvelo-tester:linux" />
+                    <Field label="Agent Docker Image" id="docker_image" value={form.docker_image} onChange={set('docker_image')}
+                      placeholder="openvelo-agent2:linux" />
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                      <WorkflowSelect id="coder_workflow_id" label="Coder workflow" kind="coder" workflows={workflows}
+                        value={form.coder_workflow_id} onChange={setWorkflow('coder_workflow_id')} />
+                      <WorkflowSelect id="tester_workflow_id" label="Tester workflow" kind="tester" workflows={workflows}
+                        value={form.tester_workflow_id} onChange={setWorkflow('tester_workflow_id')} />
+                    </div>
                     <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                       <Field label="Build CMD" id="build_cmd" value={form.build_cmd} onChange={set('build_cmd')}
                         placeholder="make build" />
@@ -333,6 +352,14 @@ export function ProjectForm({ initial, suggestedPort, onSubmit, onCancel, isSubm
                         onChange={setNum('agent_max_timeout')} />
                     </div>
                     <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                      <Field label="Command Timeout (seconds)" id="agent_cmd_timeout" type="number" value={form.agent_cmd_timeout}
+                        onChange={setNum('agent_cmd_timeout')} />
+                      <p className="text-xs text-muted-foreground sm:self-end -mt-2">
+                        Bound for the setup script and the build/test commands. Raise it for projects with a slow build;
+                        the default is 300s.
+                      </p>
+                    </div>
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                       <Field label="Poll Interval (ms)" id="poll_interval" type="number" value={form.poll_interval}
                         onChange={setNum('poll_interval')} />
 
@@ -350,6 +377,24 @@ export function ProjectForm({ initial, suggestedPort, onSubmit, onCancel, isSubm
                         </div>
                       </div>
                     </div>
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                      <div className="space-y-2">
+                        <Label htmlFor="allow_docker">Allow Docker access</Label>
+                        <div className="flex items-center space-x-2 pt-1">
+                          <Switch
+                            id="allow_docker"
+                            checked={form.allow_docker}
+                            onCheckedChange={setBool('allow_docker')}
+                          />
+                          <span className="text-sm text-muted-foreground">
+                            {form.allow_docker ? 'Agents can build and run Docker containers' : 'No Docker access for agents'}
+                          </span>
+                        </div>
+                        <p className="text-xs text-muted-foreground">
+                          Mounts the host Docker socket into agent containers. This grants agents root-equivalent access to the host.
+                        </p>
+                      </div>
+                    </div>
                   </div>
                   {!initial && (
                     <div className="pt-4 flex justify-end">
@@ -361,82 +406,11 @@ export function ProjectForm({ initial, suggestedPort, onSubmit, onCancel, isSubm
                 </TabsContent>
 
                 <TabsContent value="models" className="mt-0 space-y-4">
-                  <div className="space-y-4">
-                    <ModelSelect
-                      label="Default Model *"
-                      id="default_model"
-                      value={form.default_model}
-                      onChange={set('default_model')}
-                      models={models}
-                      required
-                    />
-                    <h3 className="text-sm font-semibold">Agent Models</h3>
-                    <ModelSelect
-                      label="Blueprint Model"
-                      id="blueprint_model"
-                      value={form.blueprint_model}
-                      onChange={set('blueprint_model')}
-                      models={models}
-                      includeDefaultOption
-                    />
-                    <ModelSelect
-                      label="Coding Model"
-                      id="execution_model"
-                      value={form.execution_model}
-                      onChange={set('execution_model')}
-                      models={models}
-                      includeDefaultOption
-                    />
-                    <ModelSelect
-                      label="Review Model"
-                      id="review_model"
-                      value={form.review_model}
-                      onChange={set('review_model')}
-                      models={models}
-                      includeDefaultOption
-                    />
-                    <ModelSelect
-                      label="Documentation Model"
-                      id="documentation_model"
-                      value={form.documentation_model}
-                      onChange={set('documentation_model')}
-                      models={models}
-                      includeDefaultOption
-                    />
-                    <h3 className="text-sm font-semibold">Web-UI Models</h3>
-                    <ModelSelect
-                      label="Analyzer Model"
-                      id="analyzer_model"
-                      value={form.analyzer_model}
-                      onChange={set('analyzer_model')}
-                      models={models}
-                      includeDefaultOption
-                    />
-                    <ModelSelect
-                      label="Chat Model"
-                      id="chat_model"
-                      value={form.chat_model}
-                      onChange={set('chat_model')}
-                      models={models}
-                      includeDefaultOption
-                    />
-                    <ModelSelect
-                      label="Requirement Model"
-                      id="requirement_model"
-                      value={form.requirement_model}
-                      onChange={set('requirement_model')}
-                      models={models}
-                      includeDefaultOption
-                    />
-                    <ModelSelect
-                      label="Planning Model"
-                      id="planning_model"
-                      value={form.planning_model}
-                      onChange={set('planning_model')}
-                      models={models}
-                      includeDefaultOption
-                    />
-                  </div>
+                  <ProjectModelFields
+                    value={form}
+                    onChange={(patch) => setForm((prev) => ({ ...prev, ...patch }))}
+                    models={models}
+                  />
                   {!initial && (
                     <div className="pt-4 flex justify-end">
                       <Button type="button" onClick={handleNext} className="gap-2" disabled={!isTabValid(activeTab as TabType)}>

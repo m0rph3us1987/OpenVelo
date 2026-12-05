@@ -1,0 +1,31 @@
+{
+  "mcpServers": {
+    "fetch": {
+      "command": "uvx",
+      "args": ["mcp-server-fetch"]
+    },
+    "git": {
+      "command": "uvx",
+      "args": ["mcp-server-git", "--repository", "/repo"]
+    },
+    "filesystem": {
+      "command": "npx",
+      "args": ["-y", "@modelcontextprotocol/server-filesystem", "/repo"],
+      "env": {}
+    },
+    "remote-https": {
+      "url": "https://mcp.example.com/mcp",
+      "headers": { "Authorization": "Bearer ${REMOTE_MCP_TOKEN}" },
+      "disabled": true
+    },
+    "legacy-sse": {
+      "url": "http://192.168.1.100:8000/sse",
+      "transport": "sse",
+      "disabled": true
+    },
+    "echo-test": {
+      "command": "mcp-echo",
+      "disabled": true
+    }
+  }
+}

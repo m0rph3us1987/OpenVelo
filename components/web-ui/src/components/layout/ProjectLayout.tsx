@@ -59,7 +59,7 @@ export function ProjectLayout() {
     </div>
   );
 
-  if (project.password_hash) {
+  if (project.has_password) {
     return <PasswordGate projectId={project.id}>{content}</PasswordGate>;
   }
   return content;

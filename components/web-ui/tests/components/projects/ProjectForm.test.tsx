@@ -37,6 +37,7 @@ describe('ProjectForm toFormData', () => {
     planning_model: 'openai/gpt-4o',
     review_model: 'anthropic/claude-3-sonnet',
     documentation_model: 'google/gemini-2.0-flash',
+    reasoning_overrides: { default: 'low', review: 'high' },
     build_cmd: null,
     test_cmd: null,
     staging_branch: 'staging',
@@ -84,5 +85,12 @@ describe('ProjectForm toFormData', () => {
     const project = { ...mockProject, documentation_model: undefined as unknown as string };
     const formData = toFormData(project);
     assert.strictEqual(formData.documentation_model, '');
+  });
+
+  it('should copy reasoning overrides and drop the removed backend field', () => {
+    const formData = toFormData(mockProject);
+    assert.deepStrictEqual(formData.reasoning_overrides, { default: 'low', review: 'high' });
+    assert.ok(!('backend' in formData));
+    assert.notStrictEqual(formData.reasoning_overrides, mockProject.reasoning_overrides, 'copied, not shared');
   });
 });

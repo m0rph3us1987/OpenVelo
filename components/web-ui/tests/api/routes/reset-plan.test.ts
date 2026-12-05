@@ -96,7 +96,7 @@ function buildApp(user: User | null) {
 
 describe('projects router - reset-plan endpoint', () => {
   let db: Database.Database;
-  const adminUser: User = { id: 1, username: 'admin', role: 'ADMIN' };
+  const adminUser = { id: 1, username: 'admin', role: 'admin' } as User;
 
   beforeEach(() => {
     db = new Database(':memory:');

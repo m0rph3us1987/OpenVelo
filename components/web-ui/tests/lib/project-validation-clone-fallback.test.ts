@@ -114,6 +114,7 @@ describe('runUpdateValidation — clone fallback', () => {
       repo_pat: null,
       docker_image: 'img',
       docker_image_tester: 'img',
+      tester_uses_agent2: 0,
       backend: 'opencode',
       default_model: 'm',
       execution_model: 'm',
@@ -182,7 +183,7 @@ describe('runUpdateValidation — clone fallback', () => {
     const project = {
       id: 1, name: 'Demo', password_hash: null, port: 8080,
       repo_host: 'github', repo_url: 'https://github.com/example/demo.git', repo_pat: null,
-      docker_image: 'img', docker_image_tester: 'img', backend: 'opencode',
+      docker_image: 'img', docker_image_tester: 'img', tester_uses_agent2: 0, backend: 'opencode',
       default_model: 'm', execution_model: 'm', blueprint_model: 'm', analyzer_model: 'm',
       chat_model: 'm', requirement_model: 'm', planning_model: 'm', review_model: 'm',
       documentation_model: 'm', build_cmd: null, test_cmd: null, staging_branch: 'staging',
@@ -232,7 +233,7 @@ describe('runUpdateValidation — clone fallback', () => {
     const project = {
       id: 1, name: 'Demo', password_hash: null, port: 8080,
       repo_host: 'github', repo_url: 'https://github.com/example/demo.git', repo_pat: null,
-      docker_image: 'img', docker_image_tester: 'img', backend: 'opencode',
+      docker_image: 'img', docker_image_tester: 'img', tester_uses_agent2: 0, backend: 'opencode',
       default_model: 'm', execution_model: 'm', blueprint_model: 'm', analyzer_model: 'm',
       chat_model: 'm', requirement_model: 'm', planning_model: 'm', review_model: 'm',
       documentation_model: 'm', build_cmd: null, test_cmd: null, staging_branch: 'staging',

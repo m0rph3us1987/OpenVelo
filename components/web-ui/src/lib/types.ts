@@ -1,13 +1,18 @@
+import type { ReasoningOverrides } from './llm-endpoints';
+
 export interface Project {
   id: number;
   name: string;
-  password_hash: string | null;
+  has_password: boolean;
   port: number;
   repo_host: string;
   repo_url: string;
-  repo_pat: string | null;
+  has_repo_pat: boolean;
   docker_image: string;
-  docker_image_tester: string;
+  // NULL = use the system workflow of that kind.
+  coder_workflow_id: number | null;
+  tester_workflow_id: number | null;
+  /** Legacy, inert (no longer editable). */
   backend: string;
   default_model: string;
   execution_model: string;
@@ -18,19 +23,33 @@ export interface Project {
   planning_model: string;
   review_model: string;
   documentation_model: string;
+  /** Per-phase reasoning effort overrides (phase → effort); missing = model default. */
+  reasoning_overrides: ReasoningOverrides;
   build_cmd: string | null;
   test_cmd: string | null;
   staging_branch: string;
   poll_interval: number;
   agent_max_timeout: number;
+  /** Bound (seconds) for setup.sh / build / test commands in the agent container. */
+  agent_cmd_timeout: number;
   max_parallel_jobs: number;
   max_retries: number;
   agent_max_retries: number;
   remove_deleted_containers: number;
+  /** 1 = mount the host Docker socket into agent/tester containers. */
+  allow_docker: number;
   status: 'stopped' | 'running' | 'paused';
   pid: number | null;
   created_at: string;
   updated_at: string;
+}
+
+/** Database/worker record. Never return directly to a browser. */
+export interface InternalProject extends Omit<Project, 'has_repo_pat' | 'has_password' | 'reasoning_overrides'> {
+  /** JSON object text as stored in the DB. */
+  reasoning_overrides: string;
+  repo_pat: string | null;
+  password_hash: string | null;
 }
 
 export interface Job {
@@ -185,8 +204,8 @@ export interface ProjectFormData {
   repo_url: string;
   repo_pat: string;
   docker_image: string;
-  docker_image_tester: string;
-  backend: string;
+  coder_workflow_id: number | null;
+  tester_workflow_id: number | null;
   default_model: string;
   execution_model: string;
   analyzer_model: string;
@@ -196,15 +215,19 @@ export interface ProjectFormData {
   blueprint_model: string;
   review_model: string;
   documentation_model: string;
+  reasoning_overrides: ReasoningOverrides;
   build_cmd: string;
   test_cmd: string;
   staging_branch: string;
   poll_interval: number;
   agent_max_timeout: number;
+  /** Bound (seconds) for setup.sh / build / test commands in the agent container. */
+  agent_cmd_timeout: number;
   max_parallel_jobs: number;
   max_retries: number;
   agent_max_retries: number;
   remove_deleted_containers: boolean;
+  allow_docker: boolean;
 }
 
 export interface ThemeColors {
@@ -263,9 +286,11 @@ export interface Group {
 }
 
 export interface GroupWithRelations extends Group {
-  members: User[];
+  members: PublicUser[];
   projects: Project[];
 }
+
+export type PublicUser = Omit<User, 'password_hash'>;
 
 export type ChatMode = 'plan' | 'requirement';
 
@@ -282,4 +307,28 @@ export interface ChatSession {
   status?: string | null;
   created_at: string;
   updated_at: string;
+}
+export type WorkflowKind = 'coder' | 'tester';
+
+export interface Workflow {
+  id: number;
+  name: string;
+  kind: WorkflowKind;
+  description: string | null;
+  yaml: string;
+  is_system: number;
+  created_by: number | null;
+  created_at: string;
+  updated_at: string;
+}
+
+/** GET /api/workflows list entry (no yaml). */
+export interface WorkflowSummary {
+  id: number;
+  name: string;
+  kind: WorkflowKind;
+  description: string | null;
+  is_system: number;
+  updated_at: string;
+  used_by_projects: number;
 }

@@ -1,0 +1,14 @@
+{
+  "mcpServers": {
+    "controller": {
+      "command": "python3",
+      "args": ["/app/mcp/mcp.py"],
+      "env": {"MCP_TRANSPORT": "stdio"}
+    },
+    "playwright": {
+      "command": "playwright-mcp",
+      "args": ["--executable-path", "/usr/bin/chromium", "--no-sandbox", "--output-dir", "/tmp/playwright-mcp",
+               "--viewport-size", "${SCREEN_W:-1280}x${SCREEN_H:-1024}"]
+    }
+  }
+}

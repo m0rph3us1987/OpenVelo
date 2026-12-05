@@ -11,7 +11,8 @@ import { MobileProjectForm, mobileToFormData } from './MobileProjectForm';
 import { cn } from '@/lib/utils';
 import { Loader2, CheckCircle2, XCircle, AlertCircle } from 'lucide-react';
 import type { Project, ProjectFormData } from '@/lib/types';
-import type { Model } from '@/lib/db';
+import type { ModelRef } from '@/lib/llm-endpoints';
+import { EDIT_VALIDATION_STEPS, runUpdateValidation } from '@/lib/project-validation';
 
 interface MobileEditProjectDialogProps {
   project: Project;
@@ -31,14 +32,7 @@ interface ValidationStep {
   relevantFields?: (keyof ProjectFormData)[];
 }
 
-const VALIDATION_STEPS: ValidationStep[] = [
-  { id: 'name', label: 'Project Name Availability', tab: 'general', fieldId: 'name', relevantFields: ['name'] },
-  { id: 'port', label: 'Port Availability', tab: 'general', fieldId: 'port', relevantFields: ['port'] },
-  { id: 'models', label: 'Model Configuration', tab: 'models', fieldId: 'default_model', relevantFields: ['default_model', 'execution_model', 'analyzer_model', 'chat_model', 'requirement_model', 'planning_model', 'blueprint_model', 'review_model', 'documentation_model'] },
-  { id: 'repo', label: 'Repository Connection', tab: 'repo', fieldId: 'repo_url', relevantFields: ['repo_url', 'repo_pat'] },
-  { id: 'docker', label: 'Docker Image Implementer', tab: 'execution', fieldId: 'docker_image', relevantFields: ['docker_image'] },
-  { id: 'docker_tester', label: 'Docker Image Tester', tab: 'execution', fieldId: 'docker_image_tester', relevantFields: ['docker_image_tester'] },
-];
+const VALIDATION_STEPS: ValidationStep[] = EDIT_VALIDATION_STEPS;
 
 const SECTION_TABS = [
   { id: 'general', title: 'General' },
@@ -47,10 +41,6 @@ const SECTION_TABS = [
   { id: 'execution', title: 'Build & Exec' },
 ] as const;
 
-function hasRelevantFieldsChanged(initial: ProjectFormData, current: ProjectFormData, fields?: (keyof ProjectFormData)[]): boolean {
-  if (!fields) return false;
-  return fields.some(field => String(initial[field]) !== String(current[field]));
-}
 
 function buildInitialData(project: Project): ProjectFormData {
   return {
@@ -59,10 +49,11 @@ function buildInitialData(project: Project): ProjectFormData {
     port: project.port,
     repo_host: project.repo_host || 'github',
     repo_url: project.repo_url,
-    repo_pat: project.repo_pat || '',
+    repo_pat: '',
     docker_image: project.docker_image,
-    docker_image_tester: project.docker_image_tester,
-    backend: project.backend,
+    coder_workflow_id: project.coder_workflow_id ?? null,
+    tester_workflow_id: project.tester_workflow_id ?? null,
+    reasoning_overrides: { ...(project.reasoning_overrides ?? {}) },
     default_model: project.default_model ?? '',
     execution_model: project.execution_model ?? '',
     analyzer_model: project.analyzer_model ?? '',
@@ -77,10 +68,12 @@ function buildInitialData(project: Project): ProjectFormData {
     staging_branch: project.staging_branch,
     poll_interval: project.poll_interval,
     agent_max_timeout: project.agent_max_timeout,
+    agent_cmd_timeout: project.agent_cmd_timeout ?? 1800,
     max_parallel_jobs: project.max_parallel_jobs,
     max_retries: project.max_retries ?? 3,
     agent_max_retries: project.agent_max_retries ?? 3,
     remove_deleted_containers: (project.remove_deleted_containers ?? 1) === 1,
+    allow_docker: (project.allow_docker ?? 0) === 1,
   };
 }
 
@@ -90,7 +83,7 @@ export function MobileEditProjectDialog({ project, projectId, open, onOpenChange
   const [validationSteps, setValidationSteps] = React.useState<ValidationStep[]>(VALIDATION_STEPS);
   const [activeSection, setActiveSection] = React.useState<string>('general');
   const [focusFieldOverride, setFocusFieldOverride] = React.useState<string | null>(null);
-  const [models, setModels] = React.useState<Model[]>([]);
+  const [models, setModels] = React.useState<ModelRef[]>([]);
   const [freshProject, setFreshProject] = React.useState<Project | null>(null);
   const [form, setForm] = React.useState<ProjectFormData>(buildInitialData(project));
 
@@ -110,7 +103,7 @@ export function MobileEditProjectDialog({ project, projectId, open, onOpenChange
       .catch(() => {});
     fetch('/api/models')
       .then((r) => r.json())
-      .then((data: Model[]) => setModels(data))
+      .then((data: ModelRef[]) => setModels(data))
       .catch(() => {});
   }, [open, projectId, project]);
 
@@ -124,90 +117,27 @@ export function MobileEditProjectDialog({ project, projectId, open, onOpenChange
     setIsSubmitting(true);
     setValidationOpen(true);
 
-    const data = form;
-    const initialData = buildInitialData(project);
-
-    const stepsToValidate = VALIDATION_STEPS.map(step => ({
-      ...step,
-      status: hasRelevantFieldsChanged(initialData, data, step.relevantFields) ? 'pending' as const : 'skipped' as const,
-    }));
-
-    setValidationSteps(stepsToValidate);
-
-    const pendingSteps = stepsToValidate.filter(s => s.status === 'pending');
-
-    if (pendingSteps.length === 0) {
-      setValidationOpen(false);
-      try {
-        const updateRes = await fetch(`/api/projects/${project.id}`, {
-          method: 'PUT',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(data),
-        });
-
-        if (updateRes.ok) {
-          onOpenChange(false);
-          onUpdated();
-        } else {
-          const updateResult = await updateRes.json();
-          console.error('Update failed:', updateResult.error);
-        }
-      } catch (err) {
-        console.error('Update error:', err);
-      } finally {
-        setIsSubmitting(false);
-      }
-      return;
-    }
-
+    setValidationSteps(VALIDATION_STEPS.map(step => ({ ...step, status: 'skipped' })));
     try {
-      for (let i = 0; i < stepsToValidate.length; i++) {
-        const step = stepsToValidate[i];
-
-        if (step.status === 'skipped') continue;
-
-        setValidationSteps(prev => prev.map((s, idx) => i === idx ? { ...s, status: 'running' } : s));
-
-        const res = await fetch('/api/projects/validate', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ ...data, id: project.id, step: step.id }),
-        });
-
-        const result = await res.json();
-
-        if (result.success) {
-          setValidationSteps(prev => prev.map((s, idx) => i === idx ? { ...s, status: 'success' } : s));
-        } else {
-          setValidationSteps(prev => prev.map((s, idx) => i === idx ? { ...s, status: 'error', message: result.message } : s));
-
+      await runUpdateValidation(freshProject ?? project, form, {
+        onStepStatus: (index, status, message) => {
+          setValidationSteps(prev => prev.map((step, i) => i === index ? { ...step, status, message } : step));
+        },
+        onValidationFailed: (step) => {
           setFocusFieldOverride(step.fieldId || null);
           if (step.tab) setActiveSection(step.tab);
-          setIsSubmitting(false);
-          return;
-        }
-      }
-
-      const updateRes = await fetch(`/api/projects/${project.id}`, {
-        method: 'PUT',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(data),
+        },
+        onNoChanges: () => setValidationOpen(false),
+        onComplete: () => {
+          setValidationOpen(false);
+          onOpenChange(false);
+          onUpdated();
+        },
+        onError: (message) => {
+          setValidationOpen(true);
+          setValidationSteps(prev => prev.map((step, i) => i === 0 ? { ...step, status: 'error', message } : step));
+        },
       });
-
-      const updateResult = await updateRes.json();
-      if (updateRes.ok) {
-        setValidationOpen(false);
-        onOpenChange(false);
-        onUpdated();
-      } else {
-        setValidationSteps(prev => prev.map(s => ({
-          ...s,
-          status: s.status === 'running' ? 'error' : s.status,
-          message: s.status === 'running' ? (updateResult.error || 'Save failed') : s.message,
-        })));
-      }
-    } catch (err) {
-      console.error('Validation/Update error:', err);
     } finally {
       setIsSubmitting(false);
     }
@@ -261,6 +191,7 @@ export function MobileEditProjectDialog({ project, projectId, open, onOpenChange
               focusFieldOverride={focusFieldOverride}
               models={models}
               hasInitial
+              hasRepoPat={(freshProject ?? project).has_repo_pat}
             />
           </div>
           <div className="flex flex-col gap-2 pt-4 border-t border-border shrink-0">

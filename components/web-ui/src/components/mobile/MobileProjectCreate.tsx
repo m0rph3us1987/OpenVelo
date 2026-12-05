@@ -13,7 +13,7 @@ import {
 } from '@/lib/project-validation';
 import { useToast } from '@/context/ToastContext';
 import type { ProjectFormData, Project } from '@/lib/types';
-import type { Model } from '@/lib/db';
+import type { ModelRef } from '@/lib/llm-endpoints';
 
 const SECTION_TABS = [
   { id: 'general', title: 'General' },
@@ -26,7 +26,7 @@ export function MobileProjectCreate() {
   const navigate = useNavigate();
   const { showToast } = useToast();
   const [open, setOpen] = React.useState(false);
-  const [models, setModels] = React.useState<Model[]>([]);
+  const [models, setModels] = React.useState<ModelRef[]>([]);
   const [isSubmitting, setIsSubmitting] = React.useState(false);
   const [activeSection, setActiveSection] = React.useState<string>('general');
   const [steps, setSteps] = React.useState<ValidationStep[]>(
@@ -45,7 +45,7 @@ export function MobileProjectCreate() {
       .catch(() => {});
     fetch('/api/models')
       .then((r) => r.json())
-      .then((data: Model[]) => setModels(data))
+      .then((data: ModelRef[]) => setModels(data))
       .catch(() => {});
   }, []);
 

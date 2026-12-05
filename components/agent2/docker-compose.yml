@@ -1,0 +1,70 @@
+services:
+  # Local testing of the OpenVelo agent container (normally the OpenVelo
+  # orchestrator starts one container per job).
+  #   npm run gbfs:stage -- agent2      # from the repo root, once before building
+  #   docker compose build
+  #   docker compose up agent          # WebSocket ws://localhost:3001, SSE http://localhost:3001/events
+  #   docker compose run --rm agent -p "fix the failing tests"    # one-shot CLI in ./repo
+  agent:
+    build: .
+    image: openvelo-agent2:linux
+    env_file: ${ENV_FILE:-.env}
+    environment:
+      JOB_ID: ${JOB_ID:-0}
+    volumes:
+      - ./repo:/repo                               # working directory (must be empty for a cloning job)
+      - ./state:/root/.agent_state                 # session transcripts (+ optional extra mcp_servers.json)
+      - ./PERSONALITY.md:/etc/agent/PERSONALITY.md:ro
+      - agent-cache:/root/.cache                   # uv / pip caches for MCP servers
+      - agent-npm:/root/.npm
+    ports:
+      - "127.0.0.1:${AGENT_HOST_PORT:-3001}:3001"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"        # reach Ollama/vLLM/git hosts on the host
+    stdin_open: true
+    tty: true
+
+  # Same image, running the tester pipeline. The entrypoint starts
+  # dbus / Xvfb / openbox / AT-SPI / x11vnc / controller-MCP when
+  # JOB_KIND=tester (or AGENT_PIPELINE=tester), and execs the same
+  # agent-cli binary. Use this for local debugging of the tester
+  # pipeline; the orchestrator runs the production wiring.
+  #
+  #   docker compose run --rm tester   # handshake-driven tester run
+  #
+  # To drive a one-shot tester interaction without the orchestrator,
+  # set JOB_KIND=tester in .env and wire your own mock orchestrator
+  # over the WebSocket on 3001.
+  tester:
+    build: .
+    image: openvelo-agent2:linux
+    env_file: ${ENV_FILE:-.env}
+    environment:
+      JOB_ID: ${JOB_ID:-0}
+      JOB_KIND: tester
+      # Override the WebSocket port so the agent and tester can run
+      # side by side on the same host.
+      AGENT_PORT: ${TESTER_PORT:-3002}
+    volumes:
+      - ./repo:/repo
+      - ./state:/root/.agent_state
+      - ./PERSONALITY.md:/etc/agent/PERSONALITY.md:ro
+      - agent-cache:/root/.cache
+      - agent-npm:/root/.npm
+    ports:
+      - "127.0.0.1:${TESTER_PORT:-3002}:3002"
+      - "127.0.0.1:${TESTER_VNC_PORT:-5901}:5901"
+    devices:
+      - "/dev/fuse:/dev/fuse"
+    cap_add:
+      - SYS_ADMIN
+    security_opt:
+      - apparmor:unconfined
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    stdin_open: true
+    tty: true
+
+volumes:
+  agent-cache:
+  agent-npm:

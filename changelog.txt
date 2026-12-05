@@ -1,6 +1,52 @@
 Changelog
 =========
 
+2026-12-05:
+### Major Changes
+- **agent2 — new Go agent runtime:** Added `components/agent2`, a single static Go binary that replaces the TypeScript/opencode agent and the standalone tester. It runs in three modes: *server* (one job per container, the orchestrator's handshake protocol plus an SSE event stream), *CLI* (REPL / one-shot prompt) and *session server* (`-session-server`, the local HTTP API the web-ui's planning and verify chats use). The job pipeline is now a declarative workflow engine (`internal/job/engine.go`) instead of a hardcoded state machine, with a coordinator LLM loop that spawns role-scoped subagents over a shared repository. Agents are portable across OpenAI-compatible, OpenAI Responses, Anthropic, Azure OpenAI/Foundry and GitHub Copilot endpoints, with Entra ID support, prompt caching, tiktoken-based context accounting and LLM-summarized compaction.
+- **Workflows:** A job's control flow is a YAML workflow (`kind: coder` | `tester`) with roles, artifacts and steps (`builtin`, `coordinator`, `agent`, `run`) plus conditions, routes and per-step attempts. The web-ui ships a **workflow editor** (`/workflows`) with a live-validated form/YAML two-way sync, system workflows seeded from `components/web-ui/workflows/*.yaml`, cloning, import/export and per-project selection (`coder_workflow_id` / `tester_workflow_id`). The web-ui validator mirrors agent2's `-validate`, and both share a byte-identical vendored copy of the workflow JSON schema.
+- **Tester folded into agent2:** The legacy TypeScript `tester` component and the `openvelo-tester:linux` image are gone. Test jobs (`jobs.type = 'test'`) now run on the agent2 image with the project's tester workflow (`setup → tester.plan → tester.entries → tester.verdict`), keeping the X11 desktop, AT-SPI controller MCP and VNC proxy.
+- **Kilo removed as the LLM proxy:** LLM endpoints are configured once under **Settings → LLM Endpoints** (`llm_endpoints` / `llm_models` tables) and each project picks a model per phase. The legacy `models` / `providers` tables and the `kilo models` discovery shell-out are removed; model discovery now queries the configured endpoint's model list.
+- **Orchestrator authentication:** The web-ui issues a fresh project-bound worker credential (`OPENVELO_WORKER_TOKEN`) per launch and the orchestrator presents it as a bearer token — orchestrator authentication is now mandatory, even while user security is disabled. Credentials travel through the worker environment only, never a browser response or URL.
+- **Allow Docker access:** A new per-project `allow_docker` option mounts the host Docker socket into Linux agent containers so they can build and run their own deliverables. Everything an agent creates is labelled (`openvelo.agent`) and pruned when the job ends (containers, images, networks, volumes); tagged workload images are deliberately kept so expensive builds are not repeated.
+
+### Security
+- **Resource access control:** New `resource-access.ts` and `resourceMiddleware` helpers give every route a single authoritative resource selector; conflicting or mismatched `projectId` / `chatId` / `jobId` selectors are rejected instead of silently resolved.
+- **Browser WebSocket auth:** WebSocket upgrades are authenticated and authorised against the subscribed resource (`browser-ws-access.ts`), including VNC subscriptions.
+- **Credential redaction:** `credential-redaction.ts` and `diagnostic-redaction.ts` strip API keys, PATs, URL userinfo and Entra secrets from API responses, orchestrator payloads and streamed logs; repository tokens are write-only in the UI (`has_repo_pat`, `has_password`).
+- **Upload & path hardening:** Chat storage paths are validated against traversal, uploads are size- and type-checked, container inspection is scoped, and repository clone URLs are credential-safe.
+- **Binding posture:** The API and Vite dev server bind all interfaces by default (`OPENVELO_BIND_HOST` / `OPENVELO_PUBLISH_HOST` to restrict), with the security implications documented in the README.
+
+### Orchestrator
+- Per-phase LLM endpoints are forwarded to the agent container as `AGENT_LLM_<PHASE>_*` (kind, dialect, base URL, API version, auth, API key, Entra credentials, context and output token limits, reasoning effort).
+- Job dispatch carries the project's workflow (`workflow_name`, `workflow_kind`, `workflow_yaml`) in `job_list` and in the handshake.
+- New `agent_cmd_timeout` bounds the setup script and the build/test commands (`AGENT_CMD_TIMEOUT`, default 1800 s).
+- Host resource pruning (`PruneHostResources`) reclaims unused volumes, dangling images and stale build cache on a 10-minute floor.
+- The worker connection is re-authenticated on every reconnect, `hello` precedes queued job messages, and job requests are admission-limited.
+
+### Web UI
+- Project and mobile forms were reworked, with model selection extracted into `ProjectModelFields` and the new workflow pickers into `WorkflowSelect`.
+- Chat persistence moved to a dedicated `chat-storage` layer; failed test jobs now create a self-healing implementation job (`fix-job.ts`).
+- `job-dispatch.ts`, `orch-messages.ts` and `orchestrator-config.ts` centralise job payloads, orchestrator message validation and the `configure` payload.
+- The header, dashboard job list and job detail modal were updated for the new dispatch and workflow model.
+
+### Agent (legacy TypeScript agent)
+- The setup agent gained the `IN_SCOPE_FAILURE` verdict: a baseline failure that is clearly covered by the job's requested repairs no longer blocks implementation, while the post-implementation build and test checks still have to pass.
+- `setup.sh` guidance was tightened — the setup script must build, test and exit, and must not leave blocking server processes behind.
+- `run.sh` gained a `start.sh` sibling, per-launch log files, shell-wrapper-aware log naming and exit-code logging.
+- Commands run in their own process group so a timeout kills the whole tree, and `.git/info/excludes` patching no longer fails the setup stage.
+
+### Build & Tooling
+- Added `installgo.sh` (installs a current Go toolchain into `$HOME/.local/go` without sudo), `scripts/build-agent2.mjs` and `scripts/build-orchestrator.mjs` (host Go with a Docker fallback, skipped when up to date).
+- `npm run dev` builds `agent2` and the host orchestrator binary; the web-ui image compiles agent2 in a build stage and ships it at `/usr/local/bin/agent2`.
+- New npm scripts: `build:agent2`, `build:orchestrator`, `docker-image-agent2-linux`; the `tester` image scripts were removed.
+- Added a dedicated `npm run test:security` suite (orchestrator auth, resource authorization, browser WebSocket auth, chat storage, uploads, credential redaction, container inspection, cleanup containment) that runs before the regular test suite.
+- The compiled `openvelo-orchestrator` binary is now git-ignored.
+
+### Documentation & Maintenance
+- `docs/components/tester.md` was rewritten for the agent2-based tester; the agent, orchestrator, web-ui, web-ui-subsystems, environment and state-machine docs were updated, and `docs/components/web-ui.md` gained a Workflows section.
+- The README's architecture, model configuration, security and workflow sections were refreshed.
+
 2026-07-24:
 ### Enhancements & Fixes
 - **Playwright Integration:** Added Playwright MCP support (with `chromium-wrapper.sh` and `playwright-mcp.js`) for the tester component.

@@ -13,7 +13,7 @@ import {
 } from '@/lib/project-validation';
 import { useToast } from '@/context/ToastContext';
 import type { ProjectFormData, Project } from '@/lib/types';
-import type { Model } from '@/lib/db';
+import type { ModelRef } from '@/lib/llm-endpoints';
 
 const SECTION_TABS = [
   { id: 'general', title: 'General' },
@@ -29,7 +29,7 @@ export function MobileProjectEdit() {
   const { showToast } = useToast();
   const [open, setOpen] = React.useState(false);
   const [project, setProject] = React.useState<Project | null>(null);
-  const [models, setModels] = React.useState<Model[]>([]);
+  const [models, setModels] = React.useState<ModelRef[]>([]);
   const [isSubmitting, setIsSubmitting] = React.useState(false);
   const [activeSection, setActiveSection] = React.useState<string>('general');
   const [steps, setSteps] = React.useState<ValidationStep[]>(
@@ -48,7 +48,7 @@ export function MobileProjectEdit() {
       .catch(() => {});
     fetch('/api/models')
       .then((r) => r.json())
-      .then((data: Model[]) => setModels(data))
+      .then((data: ModelRef[]) => setModels(data))
       .catch(() => {});
   }, [projectId]);
 
@@ -108,6 +108,7 @@ export function MobileProjectEdit() {
               focusFieldOverride={null}
               models={models}
               hasInitial
+              hasRepoPat={project.has_repo_pat}
             />
             <MobileFieldValidationBanners steps={steps} activeSection={activeSection} />
           </div>
